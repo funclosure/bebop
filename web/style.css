@@ -1010,9 +1010,10 @@ body.col-dragging iframe { pointer-events: none; }
 .home-topic-title { font-size: 15px; font-weight: 500; line-height: 1.35; }
 .home-topic.unread .home-topic-title { font-weight: 700; }
 .home-topic-next { font-size: 13.5px; line-height: 1.35; color: var(--muted); }
-.home-new { flex: none; display: block; width: 100%; margin-top: 4px; padding: 10px 8px; border: 0; border-radius: 10px; background: none; color: var(--muted); font-size: 14px; text-align: left; }
+.home-new { flex: none; display: flex; align-items: center; gap: 8px; width: 100%; margin-top: 8px; padding: 10px 8px; border: 0; border-radius: 10px; background: none; color: var(--accent); font-size: 15px; text-align: left; }
+.home-new-icon { display: grid; }
 .home-new.current { background: var(--surface-2); }
-@media (hover: hover) { .home-new:hover { background: var(--surface); color: var(--text); } .home-new.current:hover { background: var(--surface-2); } }
+@media (hover: hover) { .home-new:hover { background: var(--surface); } .home-new.current:hover { background: var(--surface-2); } }
 .home-empty { color: var(--muted); font-size: 14px; }
 @media (hover: hover) { .home-topic:hover { background: var(--surface); } .home-topic.current:hover { background: var(--surface-2); } }
 

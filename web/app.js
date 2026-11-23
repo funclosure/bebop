@@ -1174,6 +1174,8 @@ function agentRow(name, current, unread) {
 }
 // ‹ back to All (the phone's header, the wide header and a column's): a drawn chevron, tall and
 // round-ended like the system's back chevron, in place of the thin ‹ character. One for all three.
+// New conversation: a square with a pen, as compose buttons are drawn.
+const ICON_COMPOSE = '<svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true"><path d="M11 4.5H6.5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="m17.6 3.9 2.5 2.5-7.9 7.9-3.3.8.8-3.3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>'
 const ICON_BACK = '<svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="m15.5 4-8 8 8 8" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>'
 const backChev = () => h('span', { class: 'tb-chev', html: ICON_BACK })
 const ICON_TERMINAL = '<svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2.5" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="m7.5 10 2.5 2-2.5 2M12.5 14.5h4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>'
@@ -1310,7 +1312,8 @@ function newConversationRow(key, pick) {
   const known = id => state.threads.some(t => t.id === id)
   const cur = projectOfThread(state.thread) === key && !known(state.thread) && !panes.open
   const id = cur ? state.thread : known(projectThread(key)) ? newProjectThread(key) : projectThread(key)
-  return h('button', { type: 'button', class: `home-new${cur ? ' current' : ''}`, 'aria-current': cur ? 'true' : null, onclick: () => pick(id) }, S.newConversation)
+  return h('button', { type: 'button', class: `home-new${cur ? ' current' : ''}`, 'aria-current': cur ? 'true' : null, onclick: () => pick(id) },
+    h('span', { class: 'home-new-icon', html: ICON_COMPOSE }), S.newConversation)
 }
 // A view's open topics in sort order. Archived ones are never here, so they can't be picked.
 const viewTopics = view => view.kind === 'sessions' ? [] : view.kind === 'needs' ? needsTopics() : openTopics().filter(t => projectKey(filedProject(t)) === view.key).sort(byDot)
@@ -1336,8 +1339,9 @@ function homeNodes(view, pick, term, column = false) {
   return [
     head,
     ...sessions.map(x => sessionCard(x, term, column)),
+    // First, under the sessions: reachable without scrolling past every topic (the sheet on the phone, the column on wide).
+    view.kind === 'project' ? newConversationRow(view.key, pick) : null,
     h('div', { class: 'home-topics' }, ...topics.map(t => topicItem(t, p, pick, column))),
-    view.kind === 'project' ? newConversationRow(view.key, pick) : null, // beside the conversation and on the phone
     !column && view.kind === 'needs' && !sessions.length && !topics.length ? h('p', { class: 'home-empty' }, S.needsEmpty) : null,
   ].filter(Boolean)
 }
@@ -1778,6 +1782,7 @@ $('topics-back').onclick = () => showSheet(null)
 
 async function switchThread(id, { load = true } = {}) {
   saveDraft()
+  notePlaceOf()
   if (panes.open && wide.matches) closePanes()
   if (state.home && !inHome(id)) setHome(null)
   else if (state.home) rememberTopic(state.home, id)
@@ -1792,8 +1797,40 @@ async function switchThread(id, { load = true } = {}) {
   history.replaceState(null, '', u)
   renderThreads()
   restoreDraft()
-  if (load) await loadLatest()
+  if (load) await openPlace()
   renderPresence()
+}
+
+// Each view's place (All and every topic) while the app is open: the message at the top of the
+// list and how far below the list's top it sat. Leaving a view notes it and coming back opens
+// there, so going into a topic and back to All finds All where it was, and the topic too. A view
+// left at its newest message keeps no place: it opens at the newest, with what came in since.
+const places = new Map()
+const placeKey = () => state.thread ?? '*'
+function topMessage() {
+  const nodes = messagesEl.querySelectorAll('.msg[data-id]'), top = list.getBoundingClientRect().top
+  let lo = 0, hi = nodes.length - 1, hit = null
+  while (lo <= hi) { // the first message whose bottom is below the list's top
+    const mid = (lo + hi) >> 1
+    if (nodes[mid].getBoundingClientRect().bottom > top) { hit = nodes[mid]; hi = mid - 1 } else lo = mid + 1
+  }
+  return hit ? { id: Number(hit.dataset.id), y: hit.getBoundingClientRect().top - top } : null
+}
+function notePlaceOf() {
+  if (!state.historyLoaded) return
+  const at = state.atLatest && atBottom() ? null : topMessage()
+  if (at) places.set(placeKey(), at)
+  else places.delete(placeKey())
+}
+async function openPlace() {
+  const at = places.get(placeKey()), thread = state.thread
+  if (!at) return loadLatest()
+  try { await openAt({ around: at.id }) } catch { return loadLatest() }
+  if (state.thread !== thread) return // switched again while it loaded
+  const n = state.nodes.get(at.id)
+  if (!n) { places.delete(placeKey()); return loadLatest() } // gone (deleted, or no longer in this view)
+  list.scrollTop += n.getBoundingClientRect().top - list.getBoundingClientRect().top - at.y
+  notePlace()
 }
 
 let readTimer
@@ -4243,7 +4280,7 @@ function removePasskey(p, mine) {
 }
 
 /** This app's version: web/sw.js caches it as `shell-<APP_VERSION>`. Bump both together. */
-const APP_VERSION = 'v134'
+const APP_VERSION = 'v135'
 
 // ---------- the app's icon: the mark made from the agent's name, and a seed for another one ----------
 // Seed 0 is the name's own; Settings shows nine at a time to pick from. The hub draws every

@@ -145,7 +145,9 @@ From 900 px wide, the agent's sidebar row holds the global status: presence deta
 
 From 900 px wide the right side always shows what's selected on the left. A session card in a column is a selectable row: its terminal (screen, keys, prompt, dialog cards) takes the conversation's place under the header, and a poll runs only while it's shown. Each view remembers its last selection, a topic or `pane:<id>`; a session that's gone falls back to the first topic. A project with no topics and no peer opens on its pane. A peer or a `?pane=` push selects the project and session (Sessions for one with no folder), so a session always shows beside a column, with its ‹ and, in a project's, its topics to go back to. The sidebar's Sessions row lists every session in the column, red, green, then empty, and remembers its selection like a project. There is no Sessions button in the header (v130): the topic's session button opens its session, and the sidebar's Sessions row the rest. Done, Switch session and the fleet strip are the phone's.
 
-A selected topic that gets archived moves the selection to the next open topic, or the project conversation if none is left; Undo brings it back and selects it. Every project's column ends with New conversation, which opens `project-<key>` (one per project, continued if it exists).
+A selected topic that gets archived moves the selection to the next open topic, or the project conversation if none is left; Undo brings it back and selects it. Every project's list (its column on wide windows, its page in the sheet on the phone) starts with New conversation, under its sessions and above its topics, so it's reachable without scrolling; it opens `project-<key>` (one per project, continued if it exists).
+
+Each conversation view (All and every topic) keeps its place while the app is open: leaving it notes the message at the top of the list and how far down it sat, and coming back opens a window around that message at the same height (`notePlaceOf`/`openPlace` in web/app.js). A view left at its newest message keeps no place and opens at the newest, with what came in since.
 
 ## v0.9: projects
 
