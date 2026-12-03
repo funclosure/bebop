@@ -89,8 +89,8 @@ test('items: prompts, replies, tool calls in one line, peers, notes; meta and si
   ])), errs)
   expect(a).toEqual([
     { kind: 'assistant', ts: '2026-11-04T10:00:01Z', text: 'Done.' },
-    { kind: 'tool', ts: '2026-11-04T10:00:01Z', text: 'Bash: List files', error: true },
-    { kind: 'tool', ts: '2026-11-04T10:00:01Z', text: 'search_threads (Slack): invoice' },
+    { kind: 'tool', ts: '2026-11-04T10:00:01Z', text: 'Bash: List files', tid: 't2', error: true },
+    { kind: 'tool', ts: '2026-11-04T10:00:01Z', text: 'search_threads (Slack): invoice', tid: 't3' },
   ])
   expect(itemsOf(JSON.parse(line({ type: 'system', subtype: 'compact_boundary', content: 'Conversation compacted' })), errs)[0]).toMatchObject({ kind: 'note', text: 'Conversation compacted' })
   expect(itemsOf({ type: 'api-request-blob' }, errs)).toEqual([])
@@ -126,7 +126,7 @@ test('readTranscript: pages go back from the end, oldest first, and meet without
   // A small byte budget still moves the cursor back, so paging can't stall.
   const tiny = readTranscript(p, { limit: 50, budget: 10 })
   expect(tiny.next).toBeGreaterThan(0)
-  expect(readTranscript(p, { before: 0 })).toEqual({ items: [], next: null })
+  expect(readTranscript(p, { before: 0 })).toEqual({ items: [], next: null, end: 0 })
 })
 
 // ---------- the API ----------

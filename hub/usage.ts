@@ -4,10 +4,12 @@
 // a window being { used_percentage, resets_at } (epoch seconds). File reads only: no endpoint is
 // called, and nothing in the folder is changed or deleted.
 //
-// Sessions write when their status line runs, so an idle one keeps an old number: within a window
-// usage only rises, so the highest number of the current window is the truest. A window is current
-// when its reset is still ahead and the latest any session reports; files from before a reset (or
-// from ended sessions) drop out on their own.
+// Sessions write when their status line runs, so an idle one keeps an old number, and a session can
+// write a number a little older than another's: within a window usage only rises, so the highest
+// number of the current window is the truest. Unless usage was reset inside it (the window's end
+// unchanged): a report far below the highest written before it (RESET_DROP) starts the count again.
+// A window is current when its reset is still ahead and the latest any session reports; files from
+// before a reset (or from ended sessions) drop out on their own.
 import { readdirSync, readFileSync, statSync } from 'fs'
 import { join } from 'path'
 
@@ -19,6 +21,7 @@ export type UsageWindow = { used: number; resets_at: number; updated: number }
 export type Usage = { windows: Partial<Record<UsageKey, UsageWindow>> }
 
 const SAME_WINDOW_S = 600 // resets this close together are the same window (rounding)
+const RESET_DROP = 20 // points below the highest so far: usage was reset (a late, older number is a few points)
 const MAX_AGE_MS = 8 * 864e5 // a file not written for longer than a week can't hold a current window
 const MAX_FILES = 500
 const MAX_BYTES = 64 << 10
@@ -58,9 +61,13 @@ export function readUsage(dir: string, now = Date.now()): Usage {
     const live = reports.flatMap(r => r.windows[k] && r.windows[k]!.resets_at > nowS ? [{ at: r.at, ...r.windows[k]! }] : [])
     if (!live.length) continue
     const resets = Math.max(...live.map(w => w.resets_at))
-    const current = live.filter(w => resets - w.resets_at <= SAME_WINDOW_S)
-    const used = Math.max(...current.map(w => w.used))
-    const updated = Math.max(...current.filter(w => w.used === used).map(w => w.at))
+    const current = live.filter(w => resets - w.resets_at <= SAME_WINDOW_S).sort((a, b) => a.at - b.at)
+    // In the order written: the highest, and when it was last written; far below it, a reset.
+    let used = -1, updated = 0
+    for (const w of current) {
+      if (w.used > used || w.used < used - RESET_DROP) { used = w.used; updated = w.at }
+      else if (w.used === used) updated = Math.max(updated, w.at)
+    }
     out.windows[k] = { used, resets_at: resets, updated }
   }
   return out

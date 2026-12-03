@@ -3,7 +3,7 @@
 // order and turns what it finds into a small file in the cache, so a new kind of project
 // is one more source, and neither the hub's HTTP side nor the PWA has to change.
 import { createHash } from 'crypto'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from 'fs'
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from 'fs'
 import { extname, isAbsolute, join, sep } from 'path'
 import { spawnRunner, type Runner } from './panes'
 
@@ -48,6 +48,42 @@ export const xcodeIcon: IconSource = {
   },
 }
 
+// A brand folder holds the mark someone chose on purpose, so it comes before what a build
+// happens to carry (a project may keep only a test app's icon set while its real icon lives
+// elsewhere, in an Icon Composer bundle the hub can't read).
+const BRAND_DIRS = ['brand/icon', 'brand']
+// Another appearance of the same mark (dark, tinted, clear, mono): its ground is see-through or
+// recoloured, so it isn't the face to show.
+const OTHER_LOOK = /(^|[-_. ])(dark|tinted|tint|clear|mono)([-_. ]|$)/i
+
+/** A PNG's width from its header, or 0 if it isn't a PNG. */
+function pngWidth(p: string): number {
+  let fd: number | undefined
+  try {
+    fd = openSync(p, 'r')
+    const b = Buffer.alloc(24)
+    if (readSync(fd, b, 0, 24, 0) < 24 || b.readUInt32BE(0) !== 0x89504e47 || b.toString('latin1', 12, 16) !== 'IHDR') return 0
+    return b.readUInt32BE(16)
+  } catch { return 0 } finally { if (fd !== undefined) closeSync(fd) }
+}
+
+/** A brand folder: the largest *icon*.png in brand/icon/, else in brand/, in its default look. */
+export const brandIcon: IconSource = {
+  find(dir) {
+    for (const d of BRAND_DIRS) {
+      let names: string[]
+      try { names = readdirSync(join(dir, d)) } catch { continue }
+      const best = names
+        .filter(n => /icon/i.test(n) && extname(n).toLowerCase() === '.png' && !OTHER_LOOK.test(n.slice(0, -4)))
+        .map(n => ({ p: join(dir, d, n), w: pngWidth(join(dir, d, n)) }))
+        .filter(c => c.w > 0)
+        .sort((a, b) => b.w - a.w || a.p.length - b.p.length || a.p.localeCompare(b.p))[0]
+      if (best) return best.p
+    }
+    return null
+  },
+}
+
 const WEB_DIRS = ['public', 'public/favicon', 'app/public', 'web', 'web/icons', 'src/web', 'src/web/static', 'static', 'website/assets/img', 'assets/img']
 const WEB_FILES = ['apple-touch-icon.png', 'icon-512.png', 'icon-192.png', 'android-chrome-512x512.png', 'favicon.svg', 'favicon.png', 'favicon.ico']
 
@@ -62,7 +98,7 @@ export const webIcon: IconSource = {
   },
 }
 
-export const ICON_SOURCES: IconSource[] = [xcodeIcon, webIcon]
+export const ICON_SOURCES: IconSource[] = [brandIcon, xcodeIcon, webIcon]
 const SIZE = 96 // twice the largest size the PWA draws, for retina screens
 
 export function iconResolver(o: { cacheDir: string; roots: string[]; sources?: IconSource[]; run?: Runner }) {

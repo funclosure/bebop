@@ -251,7 +251,7 @@ The numbers come from Claude Code itself, which gives your status line command a
 rl=$(echo "$input" | jq -c 'select(.rate_limits != null) | {at: (now|floor), session: .session_id, version, rate_limits}' 2>/dev/null); if [ -n "$rl" ]; then d="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/rate-limits"; sid=$(echo "$input" | jq -r '.session_id // "unknown"' | tr -cd 'A-Za-z0-9-'); mkdir -p "$d" && printf '%s\n' "$rl" > "$d/$sid.tmp" && mv -f "$d/$sid.tmp" "$d/$sid.json"; fi 2>/dev/null
 ```
 
-The hub reads that folder (`HUB_USAGE_DIR`, default `~/.claude/rate-limits`, or `$CLAUDE_CONFIG_DIR/rate-limits`) at most every 15 seconds. It never writes there and never calls anything. An idle session keeps an older number, so the app shows the highest one among the sessions that report the latest window still ahead. Files from before a reset, or not written for over a week, are ignored but left in place. Without the folder, nothing shows.
+The hub reads that folder (`HUB_USAGE_DIR`, default `~/.claude/rate-limits`, or `$CLAUDE_CONFIG_DIR/rate-limits`) at most every 15 seconds. It never writes there and never calls anything. An idle session keeps an older number, so the app shows the highest one among the sessions that report the latest window still ahead; a number far below the highest before it (more than 20 points) means usage was reset inside the window, and counting starts again from it. Files from before a reset, or not written for over a week, are ignored but left in place. Without the folder, nothing shows.
 
 ### Voice notes
 

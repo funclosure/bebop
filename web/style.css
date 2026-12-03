@@ -722,6 +722,9 @@ details.note-card[open] > summary .note-first, details.note-card[open] > summary
 .shell-cmd { margin: 6px 0; padding: 8px 10px; border-radius: 8px; background: var(--surface); font: 13px/1.4 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 /* Open terminal / back to the session: the right end of the session screen's header. */
 .pane-term-btn { margin-left: auto; }
+/* Screen / Chat on a Claude session (its transcript is the chat): before Open terminal. */
+.pane-view-btn { margin-left: auto; padding: 6px 10px; font-size: 15px; }
+.pane-view-btn:not([hidden]) ~ .pane-term-btn { margin-left: 0; }
 .pane-term-btn.closing { color: var(--alert); }
 /* An agent's mark (sparkle) or a terminal's (>_) beside a session's name. */
 .agent-mark { display: inline-flex; flex: none; color: var(--muted); align-self: center; }
@@ -736,7 +739,7 @@ details.note-card[open] > summary .note-first, details.note-card[open] > summary
 /* Earlier turns above the live screen (from the transcript). Text in the app's font, tool
    calls one mono line each, a "Now" rule where the live screen starts. */
 .pane-hist { margin-top: auto; min-width: 0; font: 14px/1.45 var(--font); }
-.pane-hist:not([hidden]) + .pane-lines { margin-top: 0; }
+.pane-hist:not([hidden]) ~ .pane-lines { margin-top: 0; }
 .pane-hist-more { display: block; margin: 2px auto 10px; padding: 6px 14px; border: 1px solid var(--line); border-radius: 999px; background: none; color: var(--accent); font: 13px var(--font); cursor: pointer; }
 .pane-hist-more:disabled { color: var(--muted); border-color: transparent; cursor: default; }
 .ph { margin: 0 0 8px; overflow-wrap: anywhere; }
@@ -760,9 +763,31 @@ details.ph-tools[open] > summary { margin-bottom: 3px; }
 .ph-note { text-align: center; color: var(--muted); font-size: 12px; }
 .ph-now { display: flex; align-items: center; gap: 8px; margin: 4px 0 8px; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
 .ph-now::before, .ph-now::after { content: ''; flex: 1; border-top: 1px solid color-mix(in srgb, var(--faint) 60%, transparent); }
+/* Sessions as chat: the transcript is the view (the screen is a peek). Prompts are bubbles on
+   the right, replies run in the app's font, tool calls stay one quiet line each. */
+.pane-screen.chat .pane-lines, .pane-screen.chat .pane-now { display: none; }
+.pane-screen.chat .pane-text { padding: 10px 14px 6px; }
+.pane-screen.chat .pane-hist { font-size: 15px; line-height: 1.5; width: 100%; max-width: 760px; margin-left: auto; margin-right: auto; } /* a reading column on wide windows */
+.pane-screen.chat .pane-working { max-width: 760px; margin-left: auto; margin-right: auto; }
+.pane-screen.chat .ph { margin-bottom: 12px; }
+.pane-screen.chat .ph-user { margin-left: auto; width: fit-content; max-width: min(85%, 600px); padding: 8px 12px; border-radius: 16px 16px 4px 16px; }
+.pane-screen.chat .ph-time { text-align: right; }
+.pane-screen.chat .ph-toolrun, .pane-screen.chat details.ph-tools { margin-bottom: 12px; }
+.pane-screen.chat .ph-peer { font-size: 14px; }
+.pane-working {
+  display: flex; align-items: center; gap: 8px; width: 100%; margin: 0 0 6px; padding: 4px 0; border: 0; background: none;
+  color: var(--muted); font: 13px/1.4 var(--font); text-align: left; cursor: pointer; font-variant-numeric: tabular-nums;
+}
+.pane-working::before { content: ''; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: rec-pulse 1.2s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { .pane-working::before { animation: none; } }
 .pane-lines .tl { white-space: pre-wrap; overflow-wrap: anywhere; word-break: normal; min-height: 1.38em; }
 .pane-lines .tl.box { border-left: 1px solid color-mix(in srgb, var(--faint) 70%, transparent); margin-left: .5ch; padding-right: 1ch; }
 .pane-lines .tl.gone { color: var(--muted); font-family: var(--font); }
+/* A file diff on the screen, folded: a line saying what it adds and removes; a tap shows it. */
+.pane-lines details.tdiff > summary { list-style: none; cursor: pointer; color: var(--muted); font: 13px/1.6 var(--font); }
+.pane-lines details.tdiff > summary::-webkit-details-marker { display: none; }
+.pane-lines details.tdiff > summary::before { content: '▸ '; color: var(--faint); }
+.pane-lines details.tdiff[open] > summary::before { content: '▾ '; }
 /* A rule is a line across the width, whatever the pane's columns were; a label sits on it. */
 .pane-lines .tr { display: flex; align-items: center; gap: 1ch; height: 1.38em; color: var(--faint); }
 .pane-lines .tr::before, .pane-lines .tr::after { content: ''; flex: 1; border-top: 1px solid currentColor; opacity: .7; }
@@ -799,7 +824,9 @@ details.ph-tools[open] > summary { margin-bottom: 3px; }
 }
 #pane-prompt:focus { border-color: var(--accent); }
 #pane-prompt:disabled { background: var(--surface-2); color: var(--faint); }
-#pane-prompt:disabled::placeholder { color: var(--alert); }
+/* Off (it works, or a dialog waits): secondary, not red. The card's red kicker and the screen's red
+   edge already say a dialog waits; working is the normal state. */
+#pane-prompt:disabled::placeholder { color: var(--muted); }
 /* A dialog on the pane's screen, as a card (the ask card's options). It takes what it
    needs, up to about 60% of the height, and scrolls on its own beyond that. */
 .pane-dialog { flex: none; max-height: 72%; overflow-y: auto; overscroll-behavior: contain; padding: 10px 12px 0; border-top: 1px solid var(--line); background: var(--bg); }
@@ -822,6 +849,33 @@ details.ph-tools[open] > summary { margin-bottom: 3px; }
 }
 .pane-keys-btn.on { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
 .pane-keys-btn:disabled { opacity: .4; }
+/* Stop (the session's Esc) in the send button's place while a chat session works: a square. */
+.pane-prompt .send.stop { background: var(--text); color: var(--bg); }
+.pane-prompt .send.stop svg { display: none; }
+.pane-prompt .send.stop::before { content: ''; width: 13px; height: 13px; border-radius: 3px; background: currentColor; }
+/* Pictures to a session: the photo button beside the keys, the picked ones above the line,
+   and in the chat, a prompt's pictures in its bubble. */
+.pane-attach { width: 40px; height: 40px; border-radius: 50%; border: 1px solid var(--line); background: var(--surface); color: var(--muted); display: grid; place-items: center; }
+.pane-atts { padding: 8px 12px 0; flex: none; }
+.pane-att { padding-right: 26px; }
+.pane-atts .att img { width: 52px; height: 52px; }
+.ph-pics { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.ph-pics img { width: 120px; height: 120px; border-radius: 10px; object-fit: cover; cursor: zoom-in; background: var(--surface-2); } /* a fixed square: nothing moves when it loads */
+.ph-pic-gone { color: var(--muted); font-size: 13px; }
+/* Queued while it works: the bubble dimmed, "Queued" above its text, until the session takes it. */
+.ph.queued { opacity: .62; }
+.ph-queued { display: block; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .05em; margin-bottom: 2px; }
+.pane-screen.chat .ph-user.queued .ph-queued { text-align: right; }
+.pane-queued { min-width: 0; font: 14px/1.45 var(--font); }
+.pane-screen.chat .pane-queued { width: 100%; max-width: 760px; margin-left: auto; margin-right: auto; font-size: 15px; line-height: 1.5; }
+/* Claude Code's suggested next prompt, above the line: a tap or Tab takes it. */
+.pane-suggest {
+  flex: none; display: flex; align-items: center; gap: 8px; margin: 6px 12px 0; padding: 7px 12px; border: 1px dashed var(--line); border-radius: 12px;
+  background: none; color: var(--muted); font: 14px/1.35 var(--font); text-align: left; cursor: pointer;
+}
+.pane-suggest-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pane-suggest kbd { flex: none; padding: 1px 6px; border: 1px solid var(--line); border-radius: 5px; font: 11px var(--font); color: var(--faint); }
+@media (pointer: coarse) { .pane-suggest kbd { display: none; } }
 .pane-card .q-prompt { font-size: 16px; line-height: 1.35; }
 .pane-card .option { padding: 9px 12px; }
 .pane-card .option .label, .pane-card .option .desc { overflow-wrap: anywhere; }

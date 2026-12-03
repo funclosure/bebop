@@ -4,7 +4,7 @@
 import type { Server } from 'bun'
 import { mkdirSync, existsSync, readFileSync, writeFileSync, copyFileSync, statSync, chmodSync, rmSync, realpathSync, renameSync } from 'fs'
 import { open } from 'fs/promises'
-import { join, extname, basename, normalize, isAbsolute, relative, sep } from 'path'
+import { join, extname, basename, normalize, isAbsolute, relative, resolve, sep } from 'path'
 import { randomBytes, timingSafeEqual, createHash } from 'crypto'
 import { openDb, INBOUND, type MessageRow, type FileRow, type Sender } from './db'
 import { videoSize, type Size } from './media'
@@ -16,7 +16,7 @@ import { boundaryOf, streamMultipart } from './multipart'
 import { loadVapid, sendPushToAll, type PushPayload } from './push'
 import { iconResolver, type IconSource } from './icons'
 import { homedir, tmpdir } from 'os'
-import { findTranscript, readTranscript } from './transcript'
+import { findTranscript, readTranscript, readTranscriptAfter } from './transcript'
 import { createShells, loadShellsConfig, riskOf, ShellError, type Shells, type ShellBackend } from './shells'
 import { herdrProvider, rexProvider, rexShellBackend, herdrShellBackend, combinedProvider, createPaneWatcher, PaneError, stripAnsi, PANE_KEYS, PANE_MAX_KEYS, PANE_PROMPT_MAX, PANE_TEXT_BAD, type PaneProvider, type Pane } from './panes'
 import { runTranscriber } from './transcribe'
@@ -1780,8 +1780,13 @@ export function createHub(opts: HubOptions) {
       log(`hub: shells on (new ones in ${backends[0].name}; sharing ${cfg.share ? `on, from ${backends.map(b => b.name).join(' and ')}` : 'off'})`)
     }
   }
-  /** A shell pane says whether the hub opened it or the user shared it. */
-  const withShellModes = (list: Pane[]) => shells ? list.map(p => p.agent === 'shell' ? { ...p, shell: shells!.get(p.id)?.mode ?? 'opened' } : p) : list
+  /** A shell pane says whether the hub opened it or the user shared it. The companion's own session
+   *  says so too: its transcript is the main conversation, so Sessions shows only its screen. */
+  const withShellModes = (list: Pane[]) => {
+    const home = companion().folder?.replace(/\/+$/, '') || null
+    return list.map(p => p.agent === 'shell' ? (shells ? { ...p, shell: shells.get(p.id)?.mode ?? 'opened' } : p)
+      : home && p.cwd?.replace(/\/+$/, '') === home ? { ...p, companion: true } : p)
+  }
   const shellErr = (e: unknown) => e instanceof ShellError ? json({ error: e.message, code: e.code }, e.status) : paneErr(e)
   const paneAction = (pane: string, title: string, action: string, payload: unknown, login: string) =>
     db.query('INSERT INTO pane_actions (ts, pane, title, action, payload, login) VALUES (?, ?, ?, ?, ?, ?)').run(Date.now(), pane, title, action, JSON.stringify(payload), login)
@@ -1829,6 +1834,7 @@ export function createHub(opts: HubOptions) {
   }
 
   const claudeDir = opts.claudeDir ?? process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude')
+  const PANE_PICTURES_MAX = 4 // pictures with one prompt to a session
   const usage = usageReader(opts.usageDir === 'off' ? null : opts.usageDir ?? join(claudeDir, 'rate-limits'))
 
   function paneErr(e: unknown): Response {
@@ -1840,6 +1846,21 @@ export function createHub(opts: HubOptions) {
   async function paneById(id: string) {
     const list = await panes!.refresh()
     return list.find(p => p.id === id) ?? null
+  }
+
+  // Which transcript a Claude session writes: its pid's session file, else the one live session in
+  // its folder. Looked up again at most every 5 s per pane (the live tail asks every 1.5 s; a /clear
+  // or /resume moves the session to another file).
+  const transcripts = new Map<string, { at: number; t: { session: string; path: string } | null }>()
+  async function transcriptOf(p: Pane) {
+    if (p.agent !== 'claude') return null
+    const c = transcripts.get(p.id)
+    if (c && paneNow() - c.at < 5000) return c.t
+    const pid = paneProvider!.agentPid ? await paneProvider!.agentPid(p.id).catch(() => null) : null
+    const t = findTranscript({ claudeDir, pid, cwd: pid == null ? p.cwd : null })
+    if (transcripts.size > 200) transcripts.clear()
+    transcripts.set(p.id, { at: paneNow(), t })
+    return t
   }
 
   async function panesApi(req: Request, url: URL, login: string): Promise<Response> {
@@ -1869,16 +1890,23 @@ export function createHub(opts: HubOptions) {
       } catch (e) { return paneErr(e) }
     }
 
-    // Earlier turns of a Claude Code session, from its transcript, a page at a time going back.
-    // `before` is the `next` of the page after; it only counts for the same `session`.
+    // A Claude Code session's turns, from its transcript: a page at a time going back (`before` is
+    // the `next` of the page after), or the live tail (`after` is the `end` of the last read). Both
+    // count only for the same `session`; the tail answers `reset` when the session moved (a /clear).
     if (what === 'history') {
       if (req.method !== 'GET') return err(405, 'method not allowed')
       try {
-        const p = await paneById(id)
+        const rawAfter = url.searchParams.get('after')
+        const after = rawAfter != null && /^\d{1,15}$/.test(rawAfter) ? Number(rawAfter) : null
+        // The tail asks often: the list the watcher keeps will do (the screen's poll refreshes it).
+        const p = (after != null ? panes!.current().panes.find(x => x.id === id) : null) ?? await paneById(id)
         if (!p) return err(404, 'pane not found')
-        const pid = p.agent === 'claude' && paneProvider!.agentPid ? await paneProvider!.agentPid(id).catch(() => null) : null
-        const t = p.agent === 'claude' ? findTranscript({ claudeDir, pid, cwd: pid == null ? p.cwd : null }) : null
+        const t = await transcriptOf(p)
         if (!t) return json({ error: 'no transcript for this session', code: 'no_transcript' }, 404)
+        if (after != null) {
+          if (url.searchParams.get('session') !== t.session) return json({ id, session: t.session, reset: true })
+          return json({ id, session: t.session, ...readTranscriptAfter(t.path, after) })
+        }
         const raw = url.searchParams.get('before')
         const before = raw != null && /^\d{1,15}$/.test(raw) && url.searchParams.get('session') === t.session ? Number(raw) : null
         const page = readTranscript(t.path, { before, limit: Number(url.searchParams.get('limit')) || 20 })
@@ -1903,11 +1931,17 @@ export function createHub(opts: HubOptions) {
       payload = keys
     } else {
       const text = b?.text
-      if (typeof text !== 'string' || !text.trim() || text.length > PANE_PROMPT_MAX) return err(400, `text: 1 to ${PANE_PROMPT_MAX} characters`)
+      // Pictures with a prompt (uploaded to the hub first): one "Picture: <path>" line each after the
+      // text, the path to the hub's copy. Claude Code reads a picture from a path in the prompt.
+      const pics = what === 'prompt' && Array.isArray(b?.files) ? (b.files as unknown[]).map(f => typeof f === 'string' ? getFile(f) : null) : []
+      if (pics.length > PANE_PICTURES_MAX) return err(400, `files: at most ${PANE_PICTURES_MAX} pictures`)
+      if (pics.some(f => !f || !f.mime.startsWith('image/'))) return err(400, 'files: pictures uploaded to the hub')
+      if (pics.length && (shell || (await paneById(id))?.agent === 'shell')) return err(400, 'a shell takes no pictures')
+      if (typeof text !== 'string' || (!text.trim() && !pics.length) || text.length > PANE_PROMPT_MAX) return err(400, `text: 1 to ${PANE_PROMPT_MAX} characters`)
       if (what === 'text' && PANE_TEXT_BAD.test(text)) return err(400, 'text: no control characters (send Enter as a key)')
       if (shell && what === 'text') return err(400, 'a shell takes one command at a time')
       if (shell && PANE_TEXT_BAD.test(text)) return err(400, 'one line: a shell takes one command at a time')
-      payload = text
+      payload = pics.length ? [text.trim(), pics.map(f => `Picture: ${resolve(f!.path)}`).join('\n')].filter(Boolean).join('\n\n') : text
     }
     if (shell) {
       try {

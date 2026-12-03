@@ -165,6 +165,8 @@
           <h2><span id="panes-title"></span></h2>
           <div class="sheet-sub" id="panes-sub"></div>
         </div>
+        <!-- A Claude session is a chat (its transcript): Screen shows its live screen, Chat goes back. -->
+        <button class="text-btn pane-view-btn" id="pane-view-btn" type="button" hidden></button>
         <!-- A terminal in this session's folder (>_), or, on that terminal, back to the session (×). -->
         <button class="icon-btn pane-term-btn" id="pane-term-btn" type="button" aria-label="Open terminal" hidden><svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2.5" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="m7.5 10 2.5 2-2.5 2M12.5 14.5h4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg></button>
         <button class="text-btn" id="panes-close" type="button"></button>
@@ -180,7 +182,12 @@
         <div class="pane-text" id="pane-text" tabindex="0" role="log">
           <!-- Earlier turns, from the session's transcript (a session shows one screen at a time). -->
           <div class="pane-hist" id="pane-hist" hidden><button class="pane-hist-more" id="pane-hist-more" type="button"></button><div class="pane-hist-items" id="pane-hist-items"></div></div>
+          <!-- Messages sent while it works, waiting their turn (Claude Code's queue, from the transcript). -->
+          <div class="pane-queued" id="pane-queued" hidden></div>
+          <div class="ph-now" id="pane-now" hidden></div>
           <div class="pane-lines" id="pane-lines"></div>
+          <!-- While it works: Claude Code's working line, until the transcript has the turn. Tap: the screen. -->
+          <button class="pane-working" id="pane-working" type="button" hidden></button>
         </div>
         <!-- A question or permission dialog on the screen, as a card (web/dialog.js). -->
         <div class="pane-dialog" id="pane-dialog" hidden></div>
@@ -197,10 +204,18 @@
             <button type="button" data-mode="raw" aria-pressed="false">Raw</button>
           </div>
         </div>
+        <!-- Pictures to send with the prompt (a Claude session reads each from its path on the hub). -->
+        <div class="attachments pane-atts" id="pane-atts" hidden></div>
+        <!-- Claude Code's suggested next prompt (dim in its input box): a tap, or Tab, puts it in the line. -->
+        <button class="pane-suggest" id="pane-suggest" type="button" hidden><span class="pane-suggest-text"></span><kbd>Tab</kbd></button>
         <form class="pane-prompt" id="pane-prompt-form">
           <button class="pane-keys-btn" id="pane-keys-btn" type="button" aria-label="Keys" aria-pressed="false" aria-controls="pane-keys">
             <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2.5" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M7 10h.01M10 10h.01M13 10h.01M16 10h.01M7.5 14h9" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
           </button>
+          <label class="icon-btn attach pane-attach" id="pane-attach" aria-label="Add a picture" hidden>
+            <input type="file" id="pane-file-input" accept="image/*" multiple hidden>
+            <svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2.5" stroke="currentColor" stroke-width="1.8" fill="none"/><circle cx="9" cy="10" r="1.6" fill="currentColor"/><path d="m5 17 4.5-4.5 3 3 2.5-2.5L19.5 17" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" fill="none"/></svg>
+          </label>
           <textarea id="pane-prompt" rows="1" enterkeyhint="enter" autocomplete="off" autocorrect="on" spellcheck="true" maxlength="4000"></textarea>
           <button class="send" id="pane-send" type="submit" aria-label="Send to the session" disabled>
             <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 19V5M5.5 11.5 12 5l6.5 6.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>

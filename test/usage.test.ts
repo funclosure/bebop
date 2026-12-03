@@ -26,11 +26,32 @@ test('no folder, or an empty one: no windows', () => {
 
 test('the highest percent of the current window wins: idle sessions keep older, lower numbers', () => {
   const dir = freshDir()
-  report(dir, 'idle-a', S(NOW) - 30, week(3))
+  report(dir, 'idle-a', S(NOW) - 2 * 86400, week(3)) // idle for two days
   report(dir, 'busy', S(NOW) - 600, week(47)) // the highest, written 10 min ago
-  report(dir, 'idle-b', S(NOW) - 30, week(45))
+  report(dir, 'idle-b', S(NOW) - 5 * 3600, week(45))
   report(dir, 'busy-too', S(NOW) - 120, week(47)) // the same highest, written later
   expect(readUsage(dir, NOW)).toEqual({ windows: { seven_day: { used: 47, resets_at: WEEK_END, updated: S(NOW) - 120 } } })
+})
+
+test('a session writing a slightly older number after another\'s keeps the highest (as seen: 48, then 43 from another session)', () => {
+  const dir = freshDir()
+  report(dir, 'a', S(NOW) - 1800, week(48))
+  report(dir, 'b', S(NOW) - 900, week(43))
+  expect(readUsage(dir, NOW).windows.seven_day).toEqual({ used: 48, resets_at: WEEK_END, updated: S(NOW) - 1800 })
+})
+
+test('usage reset inside the window (its end unchanged): a report far below the highest before it starts again', () => {
+  // As seen: 81–90 through the afternoon, then 1–2 from 23:02 on, all with the same resets_at.
+  const dir = freshDir()
+  report(dir, 'a', S(NOW) - 4 * 3600, week(87))
+  report(dir, 'b', S(NOW) - 3 * 3600, week(90))
+  report(dir, 'c', S(NOW) - 3600, week(1))
+  report(dir, 'd', S(NOW) - 600, week(2))
+  report(dir, 'e', S(NOW) - 600, week(2))
+  expect(readUsage(dir, NOW).windows.seven_day).toEqual({ used: 2, resets_at: WEEK_END, updated: S(NOW) - 600 })
+  // A later, slightly older number after the reset still doesn't count as another.
+  report(dir, 'f', S(NOW) - 60, week(1))
+  expect(readUsage(dir, NOW).windows.seven_day?.used).toBe(2)
 })
 
 test('a window whose reset has passed is ignored, however high; resets a few minutes apart are one window', () => {

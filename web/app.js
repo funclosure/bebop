@@ -3,8 +3,9 @@
 import { marked } from './vendor/marked.js'
 import DOMPurify from './vendor/purify.js'
 import { S } from './strings.js'
-import { parseAnsi, layoutScreen, spanCss, fleetCounts, findLinks, projectThread, newProjectThread, projectOfThread, validPeer, addressed, unaddressed } from './term.js'
+import { parseAnsi, layoutScreen, spanCss, diffBlocks, fleetCounts, findLinks, projectThread, newProjectThread, projectOfThread, validPeer, addressed, unaddressed } from './term.js'
 import { parseDialog, keysFor, cardable } from './dialog.js'
+import { workingLine, picturesOf, inputBox } from './session.js'
 import { postLimiter } from './limits.js'
 import { markDataUrl, markParams, ORIGINAL_SEED, initials } from './mark.js'
 
@@ -1575,8 +1576,10 @@ const allRow = () => [h('div', { class: 'tb-main static' }, h('img', { class: 't
   h('span', { class: 'tb-text' }, h('span', { class: 'tb-title' }, $('app').dataset.name), h('span', { class: 'tb-sub' }, S.allMessages)))]
 // All: the topic of the message at the top of the list, pinned while it scrolls. Hidden over
 // messages with no topic (the agent's main conversation) on the phone. `dir`: the way the list
-// last moved (1: scrolled down, the messages going up; -1: scrolled up).
-const topicPin = { id: undefined, frame: 0, nodes: null, top: 0, dir: 1 }
+// last moved (1: scrolled down, the messages going up; -1: scrolled up). `next`/`since`: the topic
+// waiting to take the row while the list moves, and since when; `rest`: the timer for the list at
+// rest; `stale`: the row's topic changed (its session or next step), repaint it.
+const topicPin = { id: undefined, frame: 0, nodes: null, top: 0, dir: 1, next: undefined, since: 0, rest: 0, stale: false }
 new MutationObserver(() => { topicPin.nodes = null }).observe(messagesEl, { childList: true })
 // A topic row's contents, in a .tb-row inside `host`. The same topic repainted (its session or
 // next step changed): in place, no motion. Another topic: the old row leaves by one edge while the
@@ -1621,7 +1624,7 @@ function renderTopicBar() {
   bar.hidden = !on && !inBar
   bar.classList.toggle('pinned', !on)
   $('app').classList.toggle('in-topic', on)
-  topicPin.id = undefined // repaint the pinned row too
+  topicPin.stale = true // repaint the pinned row too (its session or next step)
   if (on && wide.matches) {
     const p = topicProject()
     const row = topicRow(state.thread, p ? () => toggleProjectColumn(p.key) : null, null, topicActions(curTopic()))
@@ -1635,7 +1638,7 @@ function renderTopicBar() {
     bar.replaceChildren(back, h('div', { class: 'tb-row' }, ...main)) // opened from a sheet: no motion
     bar.dataset.topic = state.thread
   } else if (!inBar) { bar.replaceChildren(); delete bar.dataset.topic }
-  updatePin()
+  updatePin(topicPin.next !== undefined) // while another topic waits for the list to settle, it keeps waiting
 }
 const PIN_PROBE = 64 // px below the top of the list: the line the row stands over
 function topThread() {
@@ -1649,19 +1652,33 @@ function topThread() {
   if (hit < 0) return null
   return state.msgs.get(Number(nodes[hit].dataset.id))?.thread ?? null
 }
-function updatePin() {
+// While the list moves, the row waits for it to settle: another topic takes it once the list has
+// been still for PIN_REST ms, or, in a long scroll, once that topic has stayed under the line for
+// PIN_HOLD ms. So the short messages of other topics passing under it (at the end of All, where
+// topics take turns) don't each swap it. `moving`: called from a scroll, or a redraw while another
+// topic waits. Otherwise (All opened, the list loaded) the row shows the topic under the line at once.
+const PIN_REST = 180, PIN_HOLD = 600
+function updatePin(moving = false) {
   const el = $('topic-pin'), all = state.thread == null && !state.home
-  const id = all ? topThread() : null
+  const top = all ? topThread() : null // the topic under the line
+  let id = top // the one the row shows
+  clearTimeout(topicPin.rest)
+  if (wide.matches) el.hidden = true
+  else if (top || !el.hidden) el.style.top = `${list.getBoundingClientRect().top - el.parentElement.getBoundingClientRect().top}px` // under any banner, over the list
+  if (wide.matches && !all) { topicPin.next = undefined; return }
+  if (moving && all && topicPin.id !== undefined && top !== topicPin.id) { // another topic waits
+    const now = performance.now()
+    if (top !== topicPin.next) { topicPin.next = top; topicPin.since = now }
+    if (now - topicPin.since < PIN_HOLD) { id = topicPin.id; topicPin.rest = setTimeout(() => updatePin(), PIN_REST) }
+  }
+  if (id === top) topicPin.next = undefined
+  if (id === topicPin.id && !topicPin.stale) return
+  topicPin.stale = false
+  topicPin.id = id
   if (wide.matches) { // in the top bar, the agent's name when there's no topic
-    el.hidden = true
-    if (!all || id === topicPin.id) return
-    topicPin.id = id
     swapRow($('topic-bar'), id ?? '', id ? topicRow(id, () => switchThread(id), ICON_CHEVRON_RIGHT, []) : allRow(), topicPin.dir)
     return
   }
-  if (id) el.style.top = `${list.getBoundingClientRect().top - el.parentElement.getBoundingClientRect().top}px` // under any banner, over the list
-  if (id === topicPin.id) return
-  topicPin.id = id
   // Coming back after messages with no topic: it just appears (the row it had would slide out).
   if (id) swapRow(el, id, topicRow(id, () => switchThread(id), ICON_CHEVRON_RIGHT), el.hidden ? 0 : topicPin.dir)
   el.hidden = !id
@@ -1673,7 +1690,7 @@ list.addEventListener('scroll', () => {
     const top = list.scrollTop
     if (top !== topicPin.top) topicPin.dir = top > topicPin.top ? 1 : -1
     topicPin.top = top
-    updatePin()
+    updatePin(true)
   })
 }, { passive: true })
 // ⋯ in the phone's topic bar: Open app, the project's page, the tools and Archive.
@@ -2739,8 +2756,18 @@ const panes = { on: false, digits: false, list: [], updated: null, open: false, 
   // when it changes), the option just tapped (busy until the screen moves on), the free-text
   // option the prompt line is typing into, and the key bar's manual override (null = auto).
   dialog: null, dlgSig: '', dlgBusy: null, dlgInput: null, keysOn: null,
-  // Earlier turns from the transcript: session, cursor (next page's `before`), button state.
+  // The transcript: session, cursors (the next page's `before`, the live tail's `after`), button state.
   hist: null,
+  // A Claude session reads as chat (its transcript), with its screen a peek: whether this one
+  // can (a transcript was found; never the companion's own, whose transcript is the main
+  // conversation), and which view the user picked ('chat' or 'screen').
+  chat: false, view: 'screen',
+  // When a prompt was last sent (Stop waits a moment after it), and pictures picked to go with the next one.
+  sentAt: 0, atts: [],
+  // File diffs on the screen the user unfolded (diffBlocks in web/term.js), by their first line.
+  diffOpen: new Set(),
+  // Messages queued while it works (from the transcript), and Claude Code's suggested next prompt.
+  queue: [], suggestion: null,
   // One of the hub's own shells (hub/shells.ts): projects that may have one, whether the open
   // pane is one, when typing was last allowed (Face ID or a write), and a command to confirm.
   shellsOn: false, shellShare: false, shell: false, armedAt: 0, confirm: null }
@@ -2901,7 +2928,14 @@ function openPane(id) {
   $('panes-list-body').hidden = true
   $('pane-screen').hidden = false
   $('pane-lines').replaceChildren()
+  panes.chat = chatable(p)
+  panes.view = panes.chat ? 'chat' : 'screen'
+  panes.screenStatus = null
+  panes.diffOpen = new Set()
+  clearPaneAtts() // pictures picked for another session don't follow
   resetHist(p)
+  renderPaneView()
+  if (panes.chat) loadEarlier() // the newest turns, at once
   paneInput.placeholder = S.panePrompt
   panes.digits = false
   renderPaneKeys()
@@ -2918,15 +2952,18 @@ async function pollPaneScreen() {
   const seq = ++panes.seq, id = panes.id
   if (id == null) return
   if (!document.hidden) {
+    const tail = pollTail() // the chat's new turns, alongside the screen
     try {
       const s = await api(`api/panes/${encodeURIComponent(id)}/screen?lines=150&ansi=1`)
       if (seq !== panes.seq) return
+      panes.screenStatus = s.status // what the session was doing when this screen was read
       renderPaneText(s.ansi ?? s.text) // a hub before colors sends text only
       setPaneStatus(s.status)
     } catch (e) {
       if (seq !== panes.seq) return
       if (e.status === 404) return paneGone() // it ended: stop polling
     }
+    await tail
   }
   if (seq === panes.seq) panes.timer = setTimeout(pollPaneScreen, 1500)
 }
@@ -2948,6 +2985,8 @@ function monoAdvance(el) {
 function renderPaneText(raw, force = false) {
   if (raw === panes.raw && !force) return
   panes.raw = raw
+  renderWorking()
+  if (chatShown()) return // laid out when the screen is shown (Screen, or a dialog with no card)
   const box = $('pane-text'), out = $('pane-lines')
   let lines = parseAnsi(raw)
   // With the dialog shown as a card, the screen shows what led up to it (the whole
@@ -2986,35 +3025,57 @@ function renderPaneText(raw, force = false) {
   }
   const nodes = []
   let table = null
-  for (const r of rows) {
+  // A file diff (an edit's or a write's) is folded: one line saying how many lines it adds and
+  // removes, a tap shows it. Each stays as it was put across the screen's refreshes.
+  const diffs = new Map(diffBlocks(rows).map(b => [b.start, b]))
+  let into = nodes, diffEnd = -1
+  const put = n => { if (into === nodes) nodes.push(n); else into.append(n) }
+  rows.forEach((r, i) => {
+    const d = diffs.get(i)
+    if (d) {
+      const text = x => x?.spans?.map(sp => sp.t).join('') ?? ''
+      const key = `${text(rows[i - 1])}|${text(r)}`.slice(0, 300) // the line above ("Updated … with 23 additions") and its first: still the same as the screen scrolls
+      const det = h('details', { class: 'tdiff', open: panes.diffOpen.has(key), ontoggle: e => { if (e.target.open) panes.diffOpen.add(key); else panes.diffOpen.delete(key) } },
+        h('summary', { style: `padding-left:${Math.min(r.lead ?? 0, maxIndent)}ch` }, S.paneDiff(d.added, d.removed)))
+      nodes.push(det); into = det; diffEnd = d.end; table = null
+    }
     if (r.kind !== 'table') table = null
-    if (r.kind === 'blank') nodes.push(h('div', { class: 'tl blank' }, '\u00a0'))
+    if (r.kind === 'blank') put(h('div', { class: 'tl blank' }, '\u00a0'))
     else if (r.kind === 'rule') {
       const label = r.label ? h('span', { class: 'tr-label' }, r.label) : null
-      nodes.push(h('div', { class: `tr ${r.align}`, style: spanCss(r.st, dark) }, label))
+      put(h('div', { class: `tr ${r.align}`, style: spanCss(r.st, dark) }, label))
     } else if (r.kind === 'table') {
-      if (!table) { table = h('div', { class: 'tt' }); nodes.push(table) }
+      if (!table) { table = h('div', { class: 'tt' }); put(table) }
       table.append(h('div', {}, ...spansOf(r.spans)))
     } else {
       const lead = Math.min(r.lead, maxIndent), indent = Math.min(r.indent, maxIndent)
-      nodes.push(h('div', { class: `tl${r.box ? ' box' : ''}`, style: `padding-left:${indent}ch;text-indent:${lead - indent}ch` }, ...spansOf(r.spans)))
+      put(h('div', { class: `tl${r.box ? ' box' : ''}`, style: `padding-left:${indent}ch;text-indent:${lead - indent}ch` }, ...spansOf(r.spans)))
     }
-  }
+    if (i === diffEnd) { into = nodes; diffEnd = -1 }
+  })
   out.replaceChildren(...nodes)
-  if (panes.stick) box.scrollTop = box.scrollHeight
+  if (panes.stick) paneToBottom()
 }
 // Follow the bottom unless the user scrolled up to read; scrolling back down follows again.
+// Only a scroll that moved counts: WebKit also sends one when the box shrinks (a card arriving
+// under it), before the resize below has kept the bottom in view.
+let paneTop = 0
+// The app's own jumps to the bottom note where they land, so their scroll event (which can come
+// a frame later, after a card has shrunk the box) doesn't read as the user scrolling up.
+function paneToBottom() { const b = $('pane-text'); b.scrollTop = b.scrollHeight; paneTop = Math.round(b.scrollTop) }
 $('pane-text').addEventListener('scroll', e => {
-  const el = e.currentTarget
-  panes.stick = el.scrollHeight - el.scrollTop - el.clientHeight < 40
+  const el = e.currentTarget, top = Math.round(el.scrollTop), moved = top !== paneTop
+  paneTop = top
+  if (moved) panes.stick = el.scrollHeight - el.scrollTop - el.clientHeight < 40
+  if (chatShown() && el.scrollTop < 300 && panes.hist?.state === 'more') loadEarlier() // the chat goes back as you scroll
 }, { passive: true })
-// A new width (rotation, a split window) refits the font; a new height (the keyboard)
-// keeps the bottom in view.
+// A new width (rotation, a split window) refits the font; a new height (the keyboard, a
+// dialog's card arriving under the chat) keeps the bottom in view.
 let paneBoxW = 0
 new ResizeObserver(([e]) => {
   const w = Math.round(e.contentRect.width)
   if (panes.raw != null && w !== paneBoxW) { paneBoxW = w; renderPaneText(panes.raw, true) }
-  else if (panes.stick) $('pane-text').scrollTop = $('pane-text').scrollHeight
+  if (panes.stick) paneToBottom() // the chat too, whose screen isn't laid out
 }).observe($('pane-text'))
 darkMode.addEventListener?.('change', () => { if (panes.raw != null) renderPaneText(panes.raw, true) })
 // ---------- shells: plain terminals the hub opened (hub/shells.ts) ----------
@@ -3156,14 +3217,15 @@ function renderShellConfirm() {
 // "Load earlier" reads the turns before it from the transcript (hub/transcript.ts), a page at
 // a time going back, and keeps the reader's place while a page lands above.
 function resetHist(p) {
-  panes.hist = { id: panes.id, session: null, next: undefined, loading: false, state: 'more', count: 0 }
+  panes.hist = { id: panes.id, session: null, next: undefined, end: null, loading: false, state: 'more', count: 0 }
+  panes.queue = []; renderQueued()
   $('pane-hist-items').replaceChildren()
   $('pane-hist').hidden = p?.agent !== 'claude'
   renderHistBtn()
 }
 function renderHistBtn() {
   const st = panes.hist?.state ?? 'more', b = $('pane-hist-more')
-  b.textContent = { more: S.paneEarlier, loading: S.paneEarlierLoading, none: S.paneEarlierNone, start: S.paneEarlierStart, failed: S.paneEarlierFailed }[st]
+  b.textContent = { more: S.paneEarlier, loading: S.paneEarlierLoading, none: panes.chat ? S.paneChatEmpty : S.paneEarlierNone, start: S.paneEarlierStart, failed: S.paneEarlierFailed }[st]
   b.disabled = st === 'loading' || st === 'none' || st === 'start'
 }
 async function loadEarlier(tries = 0) {
@@ -3173,9 +3235,15 @@ async function loadEarlier(tries = 0) {
   try {
     const r = await api(`api/panes/${encodeURIComponent(hs.id)}/history?${qs({ limit: 20, before: hs.next, session: hs.session })}`)
     if (panes.hist !== hs) return
-    if (hs.session && r.session !== hs.session) { $('pane-hist-items').replaceChildren(); hs.count = 0 } // a new session (/clear): start over
+    const moved = !!hs.session && r.session !== hs.session
+    if (moved) { $('pane-hist-items').replaceChildren(); hs.count = 0; panes.queue = [] } // a new session (/clear): start over
+    // The newest page (the first, or after a move) says where the live tail reads on from.
+    const newest = hs.next === undefined || moved
     hs.session = r.session; hs.next = r.next; hs.loading = false
+    if (newest) hs.end = r.end ?? null
     prependHist(r.items)
+    if (newest) applyQueue(r.items) // the queue as of now (an older page's is long settled)
+    if (newest && panes.stick) paneToBottom()
     hs.state = r.next == null ? (hs.count ? 'start' : 'none') : 'more'
     renderHistBtn()
     if (!r.items.length && r.next != null && tries < 3) loadEarlier(tries + 1) // a stretch with nothing to show
@@ -3184,19 +3252,123 @@ async function loadEarlier(tries = 0) {
     hs.loading = false
     hs.state = e.status === 404 ? 'none' : 'failed'
     renderHistBtn()
+    // No transcript after all (a session that can't be matched to its file): the screen, as before.
+    if (e.status === 404 && panes.chat && !hs.count) { panes.chat = false; panes.view = 'screen'; refreshPaneChrome(); if (panes.raw != null) renderPaneText(panes.raw, true) }
   }
+}
+// The live tail: what the session wrote since the last read (typed at the desk or from here),
+// on the screen's poll. A /clear or /resume moves the session to another file: read its newest
+// page instead. A failed tool call names its call, which may be on screen already.
+async function pollTail() {
+  const hs = panes.hist
+  if (!panes.chat || !hs || hs.end == null || hs.loading || hs.tailing) return
+  hs.tailing = true
+  try {
+    for (let i = 0; i < 4; i++) { // a long stretch comes in parts
+      const r = await api(`api/panes/${encodeURIComponent(hs.id)}/history?${qs({ after: hs.end, session: hs.session })}`)
+      if (panes.hist !== hs) return
+      if (r.reset || r.restart) { // start over from the newest page
+        hs.end = null; hs.next = undefined
+        return loadEarlier()
+      }
+      hs.end = r.end
+      appendHist(r.items)
+      applyQueue(r.items)
+      for (const tid of r.errors ?? []) $('pane-hist-items').querySelector(`.ph-tool[data-tid="${CSS.escape(tid)}"]`)?.classList.add('error')
+      if (!r.more) break
+    }
+  } catch {} finally { hs.tailing = false }
 }
 $('pane-hist-more').addEventListener('click', () => loadEarlier())
 function prependHist(items) {
   if (!items.length) return
   const box = $('pane-text'), wrap = $('pane-hist-items')
   const nodes = histNodes(items)
-  if (!wrap.childElementCount) nodes.push(h('div', { class: 'ph-now' }, S.paneNow))
   const top = box.scrollTop, height = box.scrollHeight
   wrap.prepend(...nodes)
   panes.hist.count += items.length
+  renderPaneView()
   box.scrollTop = top + (box.scrollHeight - height) // what the reader was looking at stays put
 }
+// New turns at the bottom. Tool calls that go on from the last run join it (a run of more than
+// three folds, as on the way back).
+function appendHist(items) {
+  if (!items.length) return
+  const box = $('pane-text'), wrap = $('pane-hist-items')
+  let i = 0
+  const last = wrap.lastElementChild
+  if (last?.matches('.ph-toolrun, details.ph-tools') && items[0].kind === 'tool') {
+    while (i < items.length && items[i].kind === 'tool') last.append(toolRow(items[i++]))
+    const n = last.querySelectorAll('.ph-tool').length
+    if (last.matches('details')) last.querySelector('summary').textContent = S.paneToolCalls(n)
+    else if (n > 3) last.replaceWith(h('details', { class: 'ph-tools' }, h('summary', {}, S.paneToolCalls(n)), ...last.children))
+  }
+  wrap.append(...histNodes(items.slice(i)))
+  panes.hist.count += items.length
+  renderPaneView()
+  if (panes.stick) paneToBottom()
+}
+// Messages sent while the session worked wait in Claude Code's queue until it takes them (mid-turn
+// or as the next turn); the transcript says when (hub/transcript.ts, kind 'queue'). They show under
+// the chat, marked Queued, until then; taken, they're ordinary turns in it.
+function applyQueue(items) {
+  let changed = false
+  for (const it of items) {
+    if (it.kind !== 'queue') continue
+    changed = true
+    if (it.op === 'enqueue') panes.queue.push({ text: it.text, name: it.name })
+    else if (it.op === 'dequeue') panes.queue.shift()
+    else { const i = panes.queue.findIndex(q => q.text === it.text); if (i >= 0) panes.queue.splice(i, 1) }
+  }
+  if (changed) renderQueued()
+}
+function renderQueued() {
+  const box = $('pane-queued')
+  box.hidden = !panes.queue.length
+  box.replaceChildren(...panes.queue.map(q => q.name
+    ? h('div', { class: 'ph ph-peer queued' }, h('b', {}, q.name), q.text, h('span', { class: 'ph-queued' }, S.paneQueued))
+    : h('div', { class: 'ph ph-user queued' }, h('span', { class: 'ph-queued' }, S.paneQueued), q.text)))
+  if (panes.stick) paneToBottom()
+}
+const toolRow = t => h('div', { class: `ph-tool${t.error ? ' error' : ''}`, title: t.text, 'data-tid': t.tid }, t.text)
+// Which view shows: the chat, unless the user picked the screen, or a dialog is up that has no
+// card (the screen and its keys answer it). Chat or not, the dialog's card sits under it. "No
+// card" counts only on a screen read while blocked: the pane list can say blocked a moment
+// before the screen shows the dialog, and the chat shouldn't flip to the screen and back.
+const chatable = p => p?.agent === 'claude' && !p.companion
+const chatShown = () => panes.chat && !panes.gone && panes.view === 'chat' && !(panes.status === 'blocked' && panes.screenStatus === 'blocked' && !panes.dialog)
+function renderPaneView() {
+  const chat = chatShown(), screen = $('pane-screen'), was = screen.classList.contains('chat'), stick = panes.stick
+  screen.classList.toggle('chat', chat)
+  const b = $('pane-view-btn')
+  b.hidden = !panes.chat || panes.gone
+  b.textContent = panes.view === 'chat' ? S.paneShowScreen : S.paneShowChat
+  b.setAttribute('aria-label', panes.view === 'chat' ? S.paneShowScreenLabel : S.paneShowChatLabel)
+  $('pane-now').hidden = chat || !panes.hist?.count
+  $('pane-now').textContent = S.paneNow
+  renderWorking()
+  if (was && !chat && panes.raw != null) renderPaneText(panes.raw, true) // the screen, laid out now
+  if (was !== chat && stick) { panes.stick = true; paneToBottom() } // still at the newest
+}
+// While it works, the chat's last line says so: Claude Code's working line off the screen
+// ("Burrowing… · 1m 48s · ↓ 9.7k tokens"); the transcript has a turn only once it's finished.
+function renderWorking() {
+  const el = $('pane-working'), on = chatShown() && panes.status === 'working', had = !el.hidden
+  el.hidden = !on
+  if (on) {
+    const w = panes.raw == null ? null : workingLine(stripSgr(panes.raw))
+    el.textContent = w ? [w.verb, w.detail].filter(Boolean).join(' · ') : S.paneWorking
+  }
+  if (on !== had && panes.stick) paneToBottom() // it comes and goes under the newest turn
+}
+const stripSgr = s => String(s).replace(/\x1b\[[0-9;:]*m/g, '')
+$('pane-view-btn').onclick = () => {
+  panes.view = panes.view === 'chat' ? 'screen' : 'chat'
+  panes.stick = true
+  refreshPaneChrome() // the view, and the keys that come with the screen
+  paneToBottom()
+}
+$('pane-working').onclick = () => { panes.view = 'screen'; panes.stick = true; refreshPaneChrome(); paneToBottom() }
 const histTime = ts => {
   const d = new Date(ts)
   return dayKey(d) === dayKey(Date.now()) ? timeFmt.format(d) : `${dayFmt.format(d)}, ${timeFmt.format(d)}`
@@ -3206,14 +3378,19 @@ function histNodes(items) {
   let tools = []
   const flush = () => {
     if (!tools.length) return
-    const rows = tools.map(t => h('div', { class: `ph-tool${t.error ? ' error' : ''}`, title: t.text }, t.text))
+    const rows = tools.map(toolRow)
     out.push(tools.length > 3 ? h('details', { class: 'ph-tools' }, h('summary', {}, S.paneToolCalls(tools.length)), ...rows) : h('div', { class: 'ph-toolrun' }, ...rows))
     tools = []
   }
   for (const it of items) {
+    if (it.kind === 'queue') continue // the queue shows under the chat (renderQueued)
     if (it.kind === 'tool') { tools.push(it); continue }
     flush()
-    if (it.kind === 'user') out.push(h('div', { class: 'ph ph-user' }, it.ts ? h('span', { class: 'ph-time' }, histTime(it.ts)) : null, it.text))
+    if (it.kind === 'user') {
+      const { text, pictures } = picturesOf(it.text) // sent from here with pictures: show them, not their paths
+      out.push(h('div', { class: 'ph ph-user' }, it.ts ? h('span', { class: 'ph-time' }, histTime(it.ts)) : null, text || null,
+        pictures.length ? h('div', { class: 'ph-pics' }, ...pictures.map((id, i) => h('img', { src: fileUrl(id), alt: S.panePicture, loading: 'lazy', onclick: () => openViewer(pictures, i), onerror: e => e.target.replaceWith(h('span', { class: 'ph-pic-gone' }, S.panePicture)) }))) : null))
+    }
     else if (it.kind === 'assistant') out.push(addCopyButtons(h('div', { class: 'ph ph-assistant md', html: md(it.text) })))
     else if (it.kind === 'peer') out.push(h('div', { class: 'ph ph-peer' }, h('b', {}, it.name), it.text))
     else out.push(h('div', { class: 'ph ph-note' }, it.text))
@@ -3228,6 +3405,7 @@ function paneGone() {
   panes.dialog = null; panes.dlgSig = ''; panes.dlgInput = null
   renderDialog()
   $('pane-lines').replaceChildren(h('div', { class: 'tl gone' }, S.paneGone))
+  panes.view = 'screen' // where it says it ended
   setPaneStatus(null)
 }
 function setPaneStatus(st) {
@@ -3269,11 +3447,21 @@ function updateDialog() {
 function refreshPaneChrome() {
   const blocked = panes.status === 'blocked', card = !!panes.dialog, typing = !!panes.dlgInput
   $('pane-screen').classList.toggle('blocked', blocked)
+  // While a chat session works, a prompt queues, as one typed at the desk does (Claude Code takes
+  // it in mid-turn or as the next turn).
+  const busy = panes.chat && panes.status === 'working' && !card
   paneInput.disabled = panes.gone || ((blocked || card) && !typing)
-  paneInput.placeholder = panes.shell ? S.shellPrompt : typing ? S.paneTypeHint : card ? S.paneCardHint : blocked ? S.paneBlockedHint : S.panePrompt
-  const keys = keysShown()
+  $('pane-attach').hidden = !panes.chat || panes.gone || paneInput.disabled // off with the line: room for its hint
+  paneInput.placeholder = panes.shell ? S.shellPrompt : typing ? S.paneTypeHint : card ? S.paneCardHint : blocked ? S.paneBlockedHint : busy ? S.paneQueueHint : S.panePrompt
+  renderPaneView()
+  // The suggested next prompt: dim in Claude Code's input box while it waits for one.
+  panes.suggestion = panes.chat && !panes.gone && !blocked && !card && panes.status !== 'working' && panes.raw != null ? inputBox(panes.raw)?.suggestion || null : null
+  // The chat has no key rows: Esc is the key (or Stop), a dialog is a card, and one with no card
+  // shows the screen, which has them.
+  const keys = keysShown() && !chatShown()
   $('pane-keys').hidden = !keys
   const kb = $('pane-keys-btn')
+  kb.hidden = chatShown()
   kb.classList.toggle('on', keys)
   kb.setAttribute('aria-pressed', keys ? 'true' : 'false')
   kb.disabled = panes.gone
@@ -3372,15 +3560,107 @@ async function sendDialogText(text) {
   } catch (e) { paneWriteFailed(e) }
   refreshPaneChrome()
 }
+// While a chat session works, the send button is Stop: the session's Esc, as the Esc key is on a
+// keyboard. Not in the moment after a send, so a second tap on the same spot doesn't stop the
+// prompt just sent.
+const STOP_GUARD_MS = 1500
+const stopShown = () => panes.chat && !panes.gone && panes.status === 'working' && !panes.dialog && Date.now() - panes.sentAt > STOP_GUARD_MS && !paneInput.value.trim() && !panes.atts.length
 function refreshPaneSend() {
-  const empty = !paneInput.value.trim()
-  $('pane-send').disabled = paneInput.disabled || empty || paneDict.busy
+  const pics = panes.atts.some(a => a.status === 'done'), loading = panes.atts.some(a => a.status === 'uploading')
+  const empty = !paneInput.value.trim() && !pics
+  const stop = stopShown(), b = $('pane-send')
+  b.classList.toggle('stop', stop)
+  b.setAttribute('aria-label', stop ? S.paneStop : S.panePrompt)
+  b.title = stop ? S.paneStop : ''
+  b.disabled = !stop && (paneInput.disabled || empty || loading || paneDict.busy)
   // Empty line: the mic takes the send button's place, as in the composer. It dictates
   // (speech → refined prompt to review), so it needs the hub's transcriber.
-  const showMic = empty && !paneInput.disabled && !paneDict.busy && dictation.on && !!(navigator.mediaDevices && window.MediaRecorder)
-  $('pane-send').hidden = showMic
+  const showMic = !stop && empty && !panes.atts.length && !paneInput.disabled && !paneDict.busy && dictation.on && !!(navigator.mediaDevices && window.MediaRecorder)
+  b.hidden = showMic
   $('pane-mic').hidden = !showMic
+  // The suggestion, while the line is empty: a tap (or Tab) puts it in the line to edit or send.
+  const sg = $('pane-suggest'), s = !paneInput.disabled && !paneInput.value && !panes.atts.length && !panes.dlgInput ? panes.suggestion : null
+  sg.hidden = !s
+  if (s) { sg.querySelector('.pane-suggest-text').textContent = s; sg.setAttribute('aria-label', S.paneSuggest(s)) }
 }
+function takeSuggestion() {
+  if (!panes.suggestion || paneInput.disabled) return
+  paneInput.value = panes.suggestion
+  growPaneInput(); refreshPaneSend()
+  paneInput.focus()
+  paneInput.setSelectionRange(paneInput.value.length, paneInput.value.length)
+}
+$('pane-suggest').onclick = takeSuggestion
+// The session's Esc: stops it while it works, cancels a dialog (as in a terminal). From the Esc
+// key while the session is open, or Stop.
+async function sendPaneEsc() {
+  if (panes.id == null || panes.gone || panes.shell) return
+  try {
+    await paneWrite('keys', { keys: ['esc'] })
+    toast(S.paneEscSent, 1200)
+    setTimeout(pollPaneScreen, 300)
+  } catch (e) { paneWriteFailed(e) }
+}
+// ---------- pictures to a session ----------
+// Picked with the photo button or pasted: uploaded at once, then sent with the prompt as ids; the
+// hub adds each one's path ("Picture: <path>"), from which Claude Code reads it. A chat session only.
+const PANE_PICTURES_MAX = 4
+function paneAttach(files) {
+  files = [...files]
+  const pics = files.filter(f => f.type.startsWith('image/'))
+  if (pics.length < files.length) toast(S.panePicturesOnly)
+  const room = Math.max(0, PANE_PICTURES_MAX - panes.atts.length)
+  if (pics.length > room) toast(S.panePicturesMax(PANE_PICTURES_MAX))
+  for (const file of pics.slice(0, room)) paneUpload({ key: `${Date.now()}-${Math.random().toString(36).slice(2)}`, file })
+  renderPaneAtts(); refreshPaneSend()
+}
+function paneUpload(a) {
+  if (!panes.atts.includes(a)) panes.atts.push(a)
+  a.status = 'uploading'; a.progress = 0
+  const fd = new FormData()
+  fd.append('file', a.file, a.file.name || 'picture.png')
+  const xhr = new XMLHttpRequest()
+  a.xhr = xhr
+  xhr.open('POST', 'api/upload')
+  xhr.upload.onprogress = ev => {
+    if (!ev.lengthComputable) return
+    a.progress = ev.loaded / ev.total
+    const bar = $('pane-atts').querySelector(`[data-att="${a.key}"] .bar i`)
+    if (bar) bar.style.width = `${a.progress * 100}%`
+  }
+  xhr.onload = () => {
+    if (xhr.status === 201) { a.meta = JSON.parse(xhr.responseText)[0]; a.status = 'done' } else { a.status = 'error'; toast(S.uploadFailed) }
+    renderPaneAtts(); refreshPaneSend()
+  }
+  xhr.onerror = () => { if (a.status !== 'gone') { a.status = 'error'; renderPaneAtts(); refreshPaneSend(); toast(S.uploadFailed) } }
+  xhr.send(fd)
+}
+function renderPaneAtts() {
+  const box = $('pane-atts')
+  box.hidden = !panes.atts.length
+  box.replaceChildren(...panes.atts.map(a => {
+    a.thumb ??= URL.createObjectURL(a.file)
+    return h('div', { class: `att pane-att${a.status === 'error' ? ' error' : ''}`, 'data-att': a.key, onclick: () => a.status === 'error' && paneUpload(a) },
+      h('img', { src: a.thumb, alt: '' }),
+      a.status === 'uploading' ? h('span', { class: 'bar' }, h('i', { style: `width:${a.progress * 100}%` })) : null,
+      h('button', { class: 'x', type: 'button', 'aria-label': 'Remove', onclick: e => {
+        e.stopPropagation(); a.status = 'gone'; a.xhr?.abort(); URL.revokeObjectURL(a.thumb)
+        panes.atts = panes.atts.filter(x => x !== a); renderPaneAtts(); refreshPaneSend()
+      } }, '✕'))
+  }))
+}
+function clearPaneAtts() {
+  for (const a of panes.atts) { if (a.status === 'uploading') { a.status = 'gone'; a.xhr?.abort() } if (a.thumb) URL.revokeObjectURL(a.thumb) }
+  panes.atts = []
+  renderPaneAtts()
+}
+$('pane-file-input').addEventListener('change', e => { paneAttach(e.target.files); e.target.value = '' })
+paneInput.addEventListener('paste', e => {
+  const files = [...(e.clipboardData?.files ?? [])]
+  if (!files.length || !panes.chat || panes.gone) return
+  e.preventDefault()
+  paneAttach(files)
+})
 // ---------- dictation on a pane's screen: speak, review the refined prompt, send ----------
 // paneDict.d = { raw, refined, mode, prefix, edits } while a draft is under review.
 const paneDict = { d: null, busy: false }
@@ -3474,18 +3754,24 @@ function flashKey(btn, cls) {
 }
 $('pane-prompt-form').addEventListener('submit', async e => {
   e.preventDefault()
+  if ($('pane-send').classList.contains('stop')) return sendPaneEsc()
   const text = paneInput.value
-  if (!text.trim() || paneInput.disabled) return
+  const files = panes.atts.filter(a => a.status === 'done').map(a => a.meta.id)
+  if ((!text.trim() && !files.length) || paneInput.disabled || panes.atts.some(a => a.status === 'uploading')) return
   if (panes.dlgInput) return sendDialogText(text)
   $('pane-send').disabled = true
   try {
     await shellArmed()
-    await paneWrite('prompt', { text })
+    await paneWrite('prompt', files.length ? { text, files } : { text })
     if (panes.shell) panes.armedAt = Date.now()
+    panes.sentAt = Date.now()
+    setTimeout(refreshPaneSend, STOP_GUARD_MS + 50) // Stop, once the moment after the send is over
     paneInput.value = ''
+    clearPaneAtts()
     clearPaneDict()
     growPaneInput()
-    toast(S.paneSent, 1200)
+    if (!chatShown()) toast(S.paneSent, 1200) // the chat shows the prompt itself, where a toast would cover it
+    panes.stick = true // the chat follows to the prompt just sent
     setTimeout(pollPaneScreen, 300)
   } catch (err) {
     if (err.body?.code === 'confirm') { panes.confirm = { text, reason: err.body.reason }; renderShellConfirm() }
@@ -3501,6 +3787,7 @@ function growPaneInput() { paneInput.style.height = 'auto'; paneInput.style.heig
 paneInput.addEventListener('input', () => { growPaneInput(); refreshPaneSend() })
 paneInput.addEventListener('keydown', e => {
   if (e.isComposing || e.keyCode === 229) return
+  if (e.key === 'Tab' && !e.shiftKey && !paneInput.value && !$('pane-suggest').hidden) { e.preventDefault(); return takeSuggestion() }
   if (e.key === 'Enter' && fine && !e.shiftKey) { e.preventDefault(); $('pane-prompt-form').requestSubmit() }
 })
 $('pane-keys-btn').onclick = () => {
@@ -3648,6 +3935,10 @@ const scopeSheet = makeSheet($('scope-sheet'))
 addEventListener('keydown', e => {
   if (e.key === 'Escape' && openSheets.length && !state.viewerOpen) { e.preventDefault(); openSheets.at(-1).hide() }
   else if (e.key === 'Escape' && search.open && !state.viewerOpen && !e.isComposing) { e.preventDefault(); closeSearch() }
+  // A session open: Esc is the session's, as in a terminal (stops it while it works, cancels a
+  // dialog); a sheet, search, the picture viewer or a recording take it first, as above. The list
+  // (and a terminal or an ended session) on a narrow window still closes.
+  else if (e.key === 'Escape' && panes.open && !$('pane-screen').hidden && !panes.shell && !panes.gone && !state.viewerOpen && !e.isComposing) { e.preventDefault(); if (!e.repeat) sendPaneEsc() }
   else if (e.key === 'Escape' && panes.open && !wide.matches && !state.viewerOpen && !e.isComposing) { e.preventDefault(); closePanes() }
 })
 
@@ -4280,7 +4571,7 @@ function removePasskey(p, mine) {
 }
 
 /** This app's version: web/sw.js caches it as `shell-<APP_VERSION>`. Bump both together. */
-const APP_VERSION = 'v135'
+const APP_VERSION = 'v142'
 
 // ---------- the app's icon: the mark made from the agent's name, and a seed for another one ----------
 // Seed 0 is the name's own; Settings shows nine at a time to pick from. The hub draws every

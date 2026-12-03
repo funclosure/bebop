@@ -346,6 +346,37 @@ export function spanCss(st, dark) {
   return css.join(';')
 }
 
+/**
+ * Claude Code's file diffs on a laid-out screen (an edit's or a write's): rows with a line number
+ * and + or - on a coloured background (a line it wrapped goes on with just + or -), and the
+ * unchanged numbered lines around them ("..." between an edit's hunks too). → `[{ start, end, added, removed }]`, row indexes
+ * (inclusive), only runs with a change in them. The screen shows each folded.
+ */
+export function diffBlocks(rows) {
+  const kindOf = r => {
+    if (r.kind !== 'text') return null
+    const t = lineText(r.spans)
+    if (/^(\d+\s+)?[+-]/.test(t) && r.spans.some(s => s.st?.bg != null)) return /^\d+\s+\+/.test(t) ? 'add' : /^\d+\s+-/.test(t) ? 'del' : 'more'
+    if (/^\d+(\s{2,}|$)/.test(t) || t.trim() === '...') return 'same' // unchanged lines, and "..." between hunks
+    return null
+  }
+  const out = []
+  let cur = null
+  const done = () => { if (cur?.changed) out.push({ start: cur.start, end: cur.end, added: cur.added, removed: cur.removed }); cur = null }
+  rows.forEach((r, i) => {
+    // An unchanged line it wrapped goes on with no number, deeper than the numbered rows.
+    const k = kindOf(r) ?? (cur && r.kind === 'text' && r.lead > cur.lead ? 'same' : null)
+    if (!k) return done()
+    cur ??= { start: i, end: i, added: 0, removed: 0, changed: false, lead: r.lead }
+    cur.end = i
+    if (k === 'add') cur.added++
+    if (k === 'del') cur.removed++
+    if (k !== 'same') cur.changed = true
+  })
+  done()
+  return out
+}
+
 /** Panes by state for the fleet line: done counts as idle, anything unknown as other. */
 export function fleetCounts(panes) {
   const n = { blocked: 0, working: 0, idle: 0, other: 0 }
