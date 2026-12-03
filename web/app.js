@@ -1641,9 +1641,22 @@ function renderTopicBar() {
   updatePin(topicPin.next !== undefined) // while another topic waits for the list to settle, it keeps waiting
 }
 const PIN_PROBE = 64 // px below the top of the list: the line the row stands over
+// The agent's typing bubble under the last message comes and goes, and its line changes length,
+// with every step the agent takes. At the end of the list the list follows it up and down, so the
+// messages under the line changed with nobody touching it, and the row kept swapping between two
+// topics. The line keeps to the messages as if the bubble weren't there: it moves up by how far
+// the list is scrolled into the bubble's own room (none until the list has followed it, none away
+// from the end).
+function bubbleShift() {
+  const t = $('typing')
+  if (t.hidden) return 0
+  const room = t.getBoundingClientRect().bottom - messagesEl.getBoundingClientRect().bottom
+  const without = Math.max(0, list.scrollHeight - room - list.clientHeight) // the end of the list without it
+  return Math.max(0, Math.min(room, list.scrollTop - without))
+}
 function topThread() {
   const nodes = topicPin.nodes ??= [...messagesEl.querySelectorAll(':scope > .msg')]
-  const y = list.getBoundingClientRect().top + PIN_PROBE
+  const y = list.getBoundingClientRect().top + PIN_PROBE - bubbleShift()
   let lo = 0, hi = nodes.length - 1, hit = -1
   while (lo <= hi) { // the first message whose bottom is below the probe line
     const mid = (lo + hi) >> 1
@@ -4571,7 +4584,7 @@ function removePasskey(p, mine) {
 }
 
 /** This app's version: web/sw.js caches it as `shell-<APP_VERSION>`. Bump both together. */
-const APP_VERSION = 'v142'
+const APP_VERSION = 'v143'
 
 // ---------- the app's icon: the mark made from the agent's name, and a seed for another one ----------
 // Seed 0 is the name's own; Settings shows nine at a time to pick from. The hub draws every
