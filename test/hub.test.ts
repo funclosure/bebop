@@ -152,7 +152,7 @@ test('progress updates in place and SSE reports it; reactions fold into targets'
   await agent('/agent/update', { method: 'POST', body: JSON.stringify({ id, text: 'Building\nUploading' }) })
   await agent('/agent/update', { method: 'POST', body: JSON.stringify({ id, done: true, text: 'Done' }) })
   await agent('/agent/react', { method: 'POST', body: JSON.stringify({ to: id, emoji: '✅' }) })
-  const ev = await events
+  const ev = (await events).filter(x => x.event !== 'needs') // the first list may come after the stream opened
   expect(ev[0]).toMatchObject({ event: 'message' })
   const updates = ev.filter(x => x.event === 'update')
   expect(updates.at(-1)!.data.body).toEqual({ text: 'Done', done: true })
@@ -225,6 +225,27 @@ test('push: payload is encrypted and expired subscriptions are removed', async (
     expect(received[0].get('authorization')).toStartWith('vapid t=')
     expect((hub.db.query('SELECT COUNT(*) AS n FROM push_subs').get() as any).n).toBe(0)
   } finally { gone.stop(true) }
+})
+
+test('push: the hub says whether a device is registered, and an ended address is not taken again', async () => {
+  let status = 201
+  const push = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response(null, { status }) })
+  const post = async (path: string, body: unknown) => (await user(path, { method: 'POST', body: JSON.stringify(body) }))
+  try {
+    const ecdh = createECDH('prime256v1'); ecdh.generateKeys()
+    const endpoint = `http://127.0.0.1:${push.port}/push/phone`
+    const sub = { endpoint, keys: { p256dh: ecdh.getPublicKey('base64url'), auth: randomBytes(16).toString('base64url') } }
+    expect(await (await post('/api/push/status', { endpoint })).json()).toEqual({ registered: false, gone: false })
+    expect((await post('/api/push/test', { endpoint })).status).toBe(404) // only a registered address is ever called
+    await post('/api/push/subscribe', sub)
+    expect(await (await post('/api/push/status', { endpoint })).json()).toEqual({ registered: true, gone: false })
+    expect(await (await post('/api/push/test', { endpoint })).json()).toEqual({ ok: true, gone: false, status: 201 })
+    status = 410
+    expect((await (await post('/api/push/test', { endpoint })).json()).gone).toBe(true)
+    expect(await (await post('/api/push/status', { endpoint })).json()).toEqual({ registered: false, gone: true })
+    expect((await (await post('/api/push/subscribe', sub)).json()).gone).toBe(true)
+    expect((hub.db.query('SELECT COUNT(*) AS n FROM push_subs').get() as any).n).toBe(0)
+  } finally { push.stop(true) }
 })
 
 test('static: index is templated with the agent name, manifest is dynamic', async () => {
@@ -548,4 +569,22 @@ test('moving messages into a topic: shown there, gone from the old topic, still 
   const list = await (await user('/api/threads')).json() as any
   expect(list.threads.find((t: any) => t.id === 'branch-x').unread ?? 0).toBe(0)
   expect((await agent('/agent/threads/branch-x/messages', { method: 'POST', body: JSON.stringify({ ids: [] }) })).status).toBe(400)
+})
+
+test('moving a message into a topic leaves the replies waiting there unread', async () => {
+  const h = startHub()
+  const tell = async (text: string, thread?: string) => (await (await h.agent('/agent/send', { method: 'POST', body: JSON.stringify({ kind: 'text', text, thread, notify: false }) })).json() as any).id as number
+  const unread = async (id: string) => ((await (await h.user('/api/threads')).json()) as any).threads.find((t: any) => t.id === id).unread
+  const move = async (ids: number[]) => (await (await h.agent('/agent/threads/kite/messages', { method: 'POST', body: JSON.stringify({ ids }) })).json() as any).moved
+  for (const text of ['one', 'two', 'three']) await tell(text, 'kite')
+  const later = await tell('belongs to kite')
+  expect(await move([later, 99_999_999])).toBe(1)
+  expect(await unread('kite')).toBe(3) // the moved one was seen in the main chat, the three were not
+  await h.user('/api/read', { method: 'POST', body: JSON.stringify({ thread: 'kite', last_id: later }) })
+  expect(await unread('kite')).toBe(0)
+  // A wrong id, in a move or in a read mark, doesn't hide what comes later.
+  await h.user('/api/read', { method: 'POST', body: JSON.stringify({ thread: 'kite', last_id: 99_999_999 }) })
+  await tell('four', 'kite')
+  expect(await unread('kite')).toBe(1)
+  h.hub.stop()
 })

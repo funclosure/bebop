@@ -64,7 +64,7 @@ test('migration: messages.sender takes peer and clock; rows, ids, files, search 
   const next = db.query(`INSERT INTO messages (ts, sender, kind, body_json) VALUES (1, 'peer', 'peer', '{}') RETURNING id`).get() as any
   expect(next.id).toBe(41)
   expect(() => db.query(`INSERT INTO messages (ts, sender, kind, body_json) VALUES (1, 'nobody', 'x', '{}')`).run()).toThrow()
-  expect(db.query(`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'messages' ORDER BY name`).all()).toEqual([{ name: 'messages_thread' }, { name: 'messages_undelivered' }, { name: 'sqlite_autoindex_messages_1' }])
+  expect(db.query(`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'messages' ORDER BY name`).all()).toEqual([{ name: 'messages_cards' }, { name: 'messages_reactions' }, { name: 'messages_thread' }, { name: 'messages_undelivered' }, { name: 'sqlite_autoindex_messages_1' }])
   db.close()
   // Once only: a second start neither copies nor rebuilds.
   const logs2: string[] = []

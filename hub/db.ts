@@ -43,7 +43,9 @@ const messagesTable = (name: string) => `CREATE TABLE IF NOT EXISTS ${name} (
       source_project TEXT
     );`
 const MESSAGE_INDEXES = `CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread, id);
-    CREATE INDEX IF NOT EXISTS messages_undelivered ON messages(sender, delivered_at);`
+    CREATE INDEX IF NOT EXISTS messages_undelivered ON messages(sender, delivered_at);
+    CREATE INDEX IF NOT EXISTS messages_cards ON messages(id) WHERE kind IN ('question','approval');
+    CREATE INDEX IF NOT EXISTS messages_reactions ON messages(json_extract(body_json, '$.to')) WHERE kind = 'reaction';`
 
 /** The counts that must match before and after the messages table is rebuilt. */
 function messageFacts(db: Database, table: string) {
@@ -104,6 +106,8 @@ function createToolInstances(db: Database) {
 
 export function openDb(path: string, log?: (m: string) => void): Database {
   const db = new Database(path, { create: true, strict: true })
+  // Another process writing (scripts/passkeys.ts, a sqlite3 shell): wait for it rather than fail.
+  db.exec('PRAGMA busy_timeout = 1000')
   db.exec('PRAGMA journal_mode = WAL')
   db.exec('PRAGMA foreign_keys = ON')
   db.exec(`
@@ -113,7 +117,9 @@ export function openDb(path: string, log?: (m: string) => void): Database {
       id TEXT PRIMARY KEY, name TEXT NOT NULL, mime TEXT NOT NULL,
       size INTEGER NOT NULL, path TEXT NOT NULL, ts INTEGER NOT NULL
     );
-    CREATE TABLE IF NOT EXISTS push_subs (endpoint TEXT PRIMARY KEY, json TEXT NOT NULL, ts INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS push_subs (endpoint TEXT PRIMARY KEY, json TEXT NOT NULL, ts INTEGER NOT NULL, passkey TEXT);
+    -- Addresses the push service has ended (404/410). Registering one again can't work: the device needs a new one.
+    CREATE TABLE IF NOT EXISTS push_dead (endpoint TEXT PRIMARY KEY, ts INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS thread_meta (id TEXT PRIMARY KEY, title TEXT, state TEXT, updated INTEGER);
     CREATE TABLE IF NOT EXISTS commands (name TEXT PRIMARY KEY, description TEXT, args TEXT, pos INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS peers (name TEXT PRIMARY KEY, kind TEXT, state TEXT, detail TEXT, project TEXT, pos INTEGER NOT NULL);
@@ -135,6 +141,8 @@ export function openDb(path: string, log?: (m: string) => void): Database {
     );
     CREATE TABLE IF NOT EXISTS lists_meta (name TEXT PRIMARY KEY, updated INTEGER);
     CREATE TABLE IF NOT EXISTS reads (thread TEXT PRIMARY KEY, last_id INTEGER NOT NULL);
+    -- Messages moved into a topic, already seen where they were: read, though above the topic's mark in reads.
+    CREATE TABLE IF NOT EXISTS read_moved (id INTEGER PRIMARY KEY);
     -- Small hub settings the user changes in the app (v0.6.7: icon_seed).
     CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     -- Every key press or prompt the user sent to a pane (v0.6), kept as an audit trail.
@@ -165,11 +173,14 @@ export function openDb(path: string, log?: (m: string) => void): Database {
       id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL, due INTEGER NOT NULL, repeat TEXT, thread TEXT, key TEXT,
       state TEXT NOT NULL DEFAULT 'scheduled', created INTEGER NOT NULL, changed_by TEXT, changed INTEGER, fired INTEGER, fires INTEGER NOT NULL DEFAULT 0
     );
+    CREATE TABLE IF NOT EXISTS handoffs (id INTEGER PRIMARY KEY, at INTEGER NOT NULL);
     CREATE UNIQUE INDEX IF NOT EXISTS timers_key ON timers(key) WHERE state = 'scheduled' AND key IS NOT NULL;
     CREATE INDEX IF NOT EXISTS timers_due ON timers(state, due);
   `)
   // v0.8: topics. A thread's lane (who's next) and one-line detail, separate from its state.
   const metaCols = (db.query('PRAGMA table_info(thread_meta)').all() as { name: string }[]).map(c => c.name)
+  // Which passkey the device was unlocked with when it asked for notifications: removing that one ends them.
+  if (!(db.query('PRAGMA table_info(push_subs)').all() as { name: string }[]).some(c => c.name === 'passkey')) db.exec('ALTER TABLE push_subs ADD COLUMN passkey TEXT')
   if (!metaCols.includes('lane')) db.exec('ALTER TABLE thread_meta ADD COLUMN lane TEXT')
   if (!metaCols.includes('detail')) db.exec('ALTER TABLE thread_meta ADD COLUMN detail TEXT')
   if (!metaCols.includes('history')) db.exec('ALTER TABLE thread_meta ADD COLUMN history TEXT')

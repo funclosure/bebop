@@ -190,3 +190,23 @@ test('search: type= filters by attachment; without words it lists the latest of 
   expect((await search(`type=photo&before=${both}`)).map(m => m.id)).toEqual([p])
   expect((await search('type=nonsense')).length).toBe(0)
 })
+
+test('the agent pages back and searches: before and q on /agent/history', async () => {
+  const h = startHub()
+  const say = async (text: string, thread?: string) => (await (await h.user('/api/messages', { method: 'POST', body: JSON.stringify({ kind: 'text', text, thread }) })).json() as any).id as number
+  const history = async (qs: string) => (await (await h.agent(`/agent/history?${qs}`)).json()) as any[]
+  const ids: number[] = []
+  for (let i = 0; i < 8; i++) ids.push(await say(i % 3 ? `note ${i}` : `the harbor plan ${i}`, i % 2 ? 'kite' : undefined))
+  const last = await history('limit=3')
+  expect(last.map(m => m.id)).toEqual(ids.slice(5))                                            // oldest first, as before
+  expect(last[0].snippet).toBeUndefined()
+  expect((await history(`limit=3&before=${last[0].id}`)).map(m => m.id)).toEqual(ids.slice(2, 5))
+  expect((await history(`thread=kite&before=${ids[5]}`)).map(m => m.id)).toEqual([ids[1], ids[3]])
+  const found = await history('q=harbor')
+  expect(found.map(m => m.id)).toEqual([ids[0], ids[3], ids[6]])
+  expect(found[1]).toMatchObject({ snippet: 'the harbor plan 3', thread: 'kite', files: [] })
+  expect((await history(`q=harbor&limit=1&before=${ids[6]}`)).map(m => m.id)).toEqual([ids[3]])
+  expect((await history('q=harbor&thread=kite')).map(m => m.id)).toEqual([ids[3]])
+  expect(await history('q=nothing-like-this')).toEqual([])
+  h.hub.stop()
+})

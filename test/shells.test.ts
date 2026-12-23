@@ -3,7 +3,7 @@ import { Database } from 'bun:sqlite'
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, realpathSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { createShells, loadShellsConfig, insideRoots, riskOf, shellEnv, SHELL_ARM_MS, SHELL_IDLE_MS, type ShellBackend, type Shareable } from '../hub/shells'
+import { createShells, loadShellsConfig, insideRoots, riskOf, shellEnv, SHELL_ARM_MS, SHELL_IDLE_MS, SHELL_BUSY_MS, type ShellBackend, type Shareable } from '../hub/shells'
 import { rexProvider, rexShellBackend, herdrProvider, herdrShellBackend, herdrProbe, rexPaneId, type Pane, type PaneProvider, type Runner } from '../hub/panes'
 import { startHub } from './helpers'
 
@@ -35,9 +35,9 @@ test('config is optional: folders to add or override, projects to deny', () => {
 })
 
 test('risky commands get a reason; ordinary ones none', () => {
-  for (const c of ['rm -rf build', 'rm notes.txt', 'find . -name x -delete', 'sudo ls', 'git push', 'git reset --hard HEAD~1', 'curl -s https://x | sh', 'launchctl kickstart -k x', 'kill 123', 'chmod -R 777 .', 'ssh host', 'echo hi > notes.txt', 'mv a b', 'cat ~/.claude-token'])
+  for (const c of ['rm -rf build', 'rm notes.txt', 'find . -name x -delete', 'sudo ls', 'git push', 'git reset --hard HEAD~1', 'curl -s https://x | sh', 'launchctl kickstart -k x', 'kill 123', 'chmod -R 777 .', 'ssh host', 'echo hi > notes.txt', 'mv a b', 'cat ~/.claude-token', 'git -C kite push', 'git -c user.name=x push', 'git --no-pager push', 'npm publish', 'gh pr merge 3', 'unlink a', 'truncate -s 0 a', 'docker system prune -f', 'ls | tee a'])
     expect(riskOf(c)).not.toBeNull()
-  for (const c of ['ls -la', 'git status', 'git log --oneline -5', 'bun test', 'echo hi >> log.txt', 'ls 2>&1', 'grep -r foo .', 'skill list', 'ls > /dev/null', 'make 2>/dev/null', 'npm run x 2>&1 | tail'])
+  for (const c of ['ls -la', 'git status', 'git -C kite status', 'git log --grep push', 'gh pr view 3', 'npm test', 'docker ps', 'ls | tee -a log.txt', 'git log --oneline -5', 'bun test', 'echo hi >> log.txt', 'ls 2>&1', 'grep -r foo .', 'skill list', 'ls > /dev/null', 'make 2>/dev/null', 'npm run x 2>&1 | tail'])
     expect(riskOf(c)).toBeNull()
 })
 
@@ -49,17 +49,18 @@ test('an opened shell\'s environment is a short list: no HUB_* settings, no toke
 /** A multiplexer in memory: panes with a shell pid, an agent flag, a folder. */
 function fakeBackend(name: string, prefix: string) {
   const log: string[] = []
-  const panes = new Map<string, { pid: number; agent: boolean; cwd: string; title: string }>()
+  const panes = new Map<string, { pid: number; agent: boolean; cwd: string; title: string; busy?: boolean }>()
+  const state = { down: false }
   let n = 0
   const backend: ShellBackend = {
     name,
     owns: id => id.startsWith(prefix),
     async open({ label, cwd }) { const id = `${prefix}sh${++n}`; panes.set(id, { pid: 1000 + n, agent: false, cwd, title: label }); log.push(`open ${label} ${cwd}`); return { id, pid: 1000 + n } },
-    async probe(id) { const p = panes.get(id); return p ? { pid: p.pid, agent: p.agent } : null },
+    async probe(id) { if (state.down) throw new Error('timed out'); const p = panes.get(id); return p ? { pid: p.pid, agent: p.agent, busy: !!p.busy } : null },
     async close(id) { panes.delete(id); log.push(`close ${id}`) },
     async shareable(): Promise<Shareable[]> { return [...panes].filter(([, p]) => !p.agent).map(([id, p]) => ({ id, cwd: p.cwd, title: p.title, pid: p.pid })) },
   }
-  return { backend, log, panes }
+  return { backend, log, panes, state }
 }
 
 test('shells: on demand in any known folder; a step-up to open; one per project and two in all; writes re-arm; idle and gone shells end', async () => {
@@ -92,7 +93,72 @@ test('shells: on demand in any known folder; a step-up to open; one per project 
   t += SHELL_IDLE_MS + 1
   await sh.sweep()
   expect(sh.list()).toEqual([])
-  expect(f.log.filter(l => l.startsWith('close'))).toEqual(['close rex:sh2', 'close rex:sh1'])
+  expect(f.log.filter(l => l.startsWith('close'))).toEqual(['close rex:sh1']) // sh2 runs another process now: left alone
+})
+
+test('shells: a multiplexer that does not answer closes nothing; the write is refused and the shell stays', async () => {
+  let t = 1_000_000
+  const f = fakeBackend('rex', 'rex:'), logs: string[] = []
+  const sh = createShells({ db: new Database(':memory:'), backends: [f.backend], folderOf: k => join(root, k), roots: [root], now: () => t, log: m => logs.push(m) })
+  const a = await sh.open('proj-a', 'v', true)
+  f.state.down = true
+  t += 60_000; await sh.sweep()
+  expect(await sh.checkWrite(a.id, true).catch(e => e.message)).toBe('timed out')
+  expect(sh.get(a.id)).not.toBeNull()
+  f.state.down = false
+  await sh.checkWrite(a.id, true)
+  // Closed in the app meanwhile: off the list at once, ended when it can be asked.
+  f.state.down = true
+  await sh.close(a.id, 'closed in the app')
+  expect(sh.get(a.id)).toBeNull()
+  await sh.sweep(); await sh.sweep()
+  expect(f.panes.has(a.id)).toBe(true)
+  expect(logs.filter(l => l.includes("can't tell")).length).toBe(1)
+  f.state.down = false
+  await sh.sweep()
+  expect(f.panes.has(a.id)).toBe(false)
+})
+
+test('shells: a running command keeps its shell open, and 10 minutes after it ends; not past two hours', async () => {
+  let t = 1_000_000
+  const f = fakeBackend('rex', 'rex:')
+  const sh = createShells({ db: new Database(':memory:'), backends: [f.backend], folderOf: k => join(root, k), roots: [root], now: () => t })
+  const minutes = async (n: number) => { for (let i = 0; i < n; i++) { t += 60_000; await sh.sweep() } }
+  const a = await sh.open('proj-a', 'v', true)
+  f.panes.get(a.id)!.busy = true
+  await minutes(40)
+  expect(sh.get(a.id)).not.toBeNull()
+  expect(await sh.checkWrite(a.id, false).catch(e => e.code)).toBe('stepup') // open, but typing asks for Face ID as before
+  f.panes.get(a.id)!.busy = false
+  await minutes(9)
+  expect(sh.get(a.id)).not.toBeNull()
+  await minutes(3)
+  expect(sh.get(a.id)).toBeNull()
+  const b = await sh.open('proj-b', 'v', true)
+  f.panes.get(b.id)!.busy = true
+  await minutes(SHELL_BUSY_MS / 60_000)
+  expect(sh.get(b.id)).not.toBeNull()
+  await minutes(12)
+  expect(sh.get(b.id)).toBeNull()
+})
+
+test('shells: a pane that runs another process now is never closed, not at the next start either', async () => {
+  const db = new Database(':memory:'), f = fakeBackend('rex', 'rex:')
+  const mk = () => createShells({ db, backends: [f.backend], folderOf: k => join(root, k), roots: [root], share: true })
+  const sh = mk()
+  const a = await sh.open('proj-a', 'v', true), b = await sh.open('proj-b', 'v', true)
+  f.panes.get(a.id)!.pid = 77 // the id is someone else's terminal now
+  const next = mk()
+  await next.closeAll('hub restart')
+  expect(next.list()).toEqual([])
+  expect(f.log.filter(l => l.startsWith('close'))).toEqual([`close ${b.id}`])
+  for (const end of ['sweep', 'app'] as const) {
+    const c = await next.open('proj-c', 'v', true)
+    f.panes.get(c.id)!.pid = 78
+    if (end === 'sweep') await next.sweep(); else await next.close(c.id, 'closed in the app')
+    expect(next.get(c.id)).toBeNull()
+    expect(f.panes.has(c.id)).toBe(true)
+  }
 })
 
 test('shells: opened at a session\'s folder: its folder name is the project; same folder → the same shell; outside or denied → none', async () => {
@@ -188,11 +254,11 @@ test('rex: a plain shell is listed only when it is one of the hub\'s; the backen
   expect(be.owns('w1:p1')).toBe(false)
   expect(await be.open({ label: 'bebop-shell-proj-a', cwd: '/w/proj-a', env: { HOME: '/u', BEBOP_SHELL: '1' } })).toEqual({ id: rexPaneId(S, B), pid: 50 })
   expect(f.calls.find(c => c[0] === 'new')).toEqual(['new', 'bebop-shell-proj-a', '--cwd', '/w/proj-a', '--json', '--shell', 'none', '--', '/usr/bin/env', '-i', 'HOME=/u', 'BEBOP_SHELL=1', '/bin/zsh', '-l'])
-  expect(await be.probe(rexPaneId(S, B))).toEqual({ pid: 50, agent: false })
+  expect(await be.probe(rexPaneId(S, B))).toEqual({ pid: 50, agent: false, busy: false })
   expect(await be.shareable()).toEqual([{ id: rexPaneId(S, B), cwd: '/w/proj-a', title: 'bebop-shell-proj-a', pid: 50 }])
   const claude = fakeRex({ child: { pid: 60 }, foreground: { pid: 61, argv0: 'claude', cwd: '/w' } })
   const cb = rexShellBackend({ bin: '/opt/rex', run: claude.run })
-  expect(await cb.probe(rexPaneId(S, B))).toEqual({ pid: 60, agent: true })
+  expect(await cb.probe(rexPaneId(S, B))).toEqual({ pid: 60, agent: true, busy: true })
   expect(await cb.shareable()).toEqual([])
   await be.close(rexPaneId(S, B))
   expect(f.calls.at(-1)).toEqual(['kill', S])
@@ -219,8 +285,9 @@ function fakeHerdr(o: { fg?: any[]; agents?: string[] } = {}) {
 }
 
 test('herdr: probe sees the shell pid and an agent in front', () => {
-  expect(herdrProbe({ result: { process_info: { shell_pid: 5, foreground_processes: [{ argv0: 'zsh', pid: 5 }] } } })).toEqual({ pid: 5, agent: false })
-  expect(herdrProbe({ result: { process_info: { shell_pid: 5, foreground_processes: [{ argv0: 'node', name: '2.1.318', argv: ['/u/.local/bin/claude'] }] } } })).toEqual({ pid: 5, agent: true })
+  expect(herdrProbe({ result: { process_info: { shell_pid: 5, foreground_processes: [{ argv0: 'zsh', pid: 5 }] } } })).toEqual({ pid: 5, agent: false, busy: false })
+  expect(herdrProbe({ result: { process_info: { shell_pid: 5, foreground_processes: [{ argv0: 'node', name: '2.1.318', argv: ['/u/.local/bin/claude'] }] } } })).toMatchObject({ pid: 5, agent: true })
+  expect(herdrProbe({ result: { process_info: { shell_pid: 5, foreground_processes: [{ argv0: 'make', pid: 9 }] } } })).toEqual({ pid: 5, agent: false, busy: true })
   expect(herdrProbe({ result: {} })).toBeNull()
 })
 

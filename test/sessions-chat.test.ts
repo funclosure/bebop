@@ -204,7 +204,7 @@ test('the screen is a peek: Screen / Chat, the working line, and a dialog with n
 test('while a chat session works, the composer stays on and a prompt queues (Stop only with an empty line)', async () => {
   const app = await web('app.js'), strings = await web('strings.js')
   const chrome = body(app, 'function refreshPaneChrome(')
-  expect(chrome).toContain('paneInput.disabled = panes.gone || ((blocked || card) && !typing)\n')
+  expect(chrome).toContain('paneInput.disabled = !panes.gone && (blocked || card) && !typing\n')
   expect(chrome).toContain('busy ? S.paneQueueHint')
   expect(strings).toContain("paneQueueHint: 'Queue a message'")
   expect(strings).not.toContain('paneWorkingHint')
@@ -263,7 +263,7 @@ test('only pictures uploaded to the hub, at most four; an empty prompt without o
 test('Esc: the key goes to the open session (after a sheet, search, the viewer or a recording); Stop is its button while it works, not right after a send', async () => {
   const app = await web('app.js'), html = await web('index.html'), css = await web('style.css')
   // The session's Esc, before the narrow window's "close the view".
-  const esc = app.indexOf("panes.open && !$('pane-screen').hidden && !panes.shell && !panes.gone && !state.viewerOpen && !e.isComposing) { e.preventDefault(); if (!e.repeat) sendPaneEsc() }")
+  const esc = app.indexOf("panes.open && !$('pane-screen').hidden && !panes.shell && !panes.gone && !state.viewerOpen && !e.isComposing) {\n")
   expect(esc).toBeGreaterThan(app.indexOf('openSheets.at(-1).hide()'))
   expect(esc).toBeGreaterThan(app.indexOf('closeSearch() }'))
   expect(esc).toBeLessThan(app.indexOf('!wide.matches && !state.viewerOpen && !e.isComposing) { e.preventDefault(); closePanes() }'))
@@ -275,7 +275,7 @@ test('Esc: the key goes to the open session (after a sheet, search, the viewer o
   expect(css).toContain('.pane-prompt .send.stop::before')
   // Pictures: the photo button (pictures only), pasting, and the ids sent with the prompt.
   expect(html).toContain('<input type="file" id="pane-file-input" accept="image/*" multiple hidden>')
-  expect(app).toContain("await paneWrite('prompt', files.length ? { text, files } : { text })")
+  expect(app).toContain("await paneWrite('prompt', files.length ? { text, files } : { text }, id)")
   expect(app).toContain("$('pane-attach').hidden = !panes.chat || panes.gone || paneInput.disabled")
   expect(body(app, 'function histNodes(')).toContain('picturesOf(it.text)')
 })

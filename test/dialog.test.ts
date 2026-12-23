@@ -1,6 +1,6 @@
 import { test, expect } from 'bun:test'
 // @ts-ignore: plain JS module shared with the PWA
-import { parseDialog, keysFor, cardable } from '../web/dialog.js'
+import { parseDialog, keysFor, cardable, questionKey } from '../web/dialog.js'
 
 const RULE = '─'.repeat(80)
 
@@ -93,7 +93,7 @@ test('dialog: several questions: header chips become tabs; the cursor may sit lo
     'Enter to select · Tab/Arrow keys to navigate · Esc to cancel',
   ].join('\n')
   const d = parseDialog(src)
-  expect(d.tabs).toEqual([{ label: 'Scope', done: false }, { label: 'Undo', done: false }, { label: 'Names', done: true }, { label: 'Submit', done: true }])
+  expect(d.tabs).toEqual([{ label: 'Scope', done: false }, { label: 'Undo', done: false }, { label: 'Names', done: true }, { label: 'Submit', done: false }])
   expect(d.header).toBe(null)
   expect(d.cursor).toBe(2)
   expect(d.prompt).toBe('Which nodes does a move cover?')
@@ -125,7 +125,7 @@ test('dialog: multi-select is a card: checkboxes, digits toggle, the Submit row 
   ].join('\n')
   const d = parseDialog(src)
   expect(d.multi).toBe(true)
-  expect(d.tabs).toEqual([{ label: 'Platforms', done: true }, { label: 'Submit', done: true }])
+  expect(d.tabs).toEqual([{ label: 'Platforms', done: true }, { label: 'Submit', done: false }])
   expect(d.options.map((o: any) => [o.label, o.description, o.checked, o.input])).toEqual([
     ['iOS', 'iPhone and iPad', false, false], ['macOS', 'Mac', true, false], ['Type something', '', false, true], ['Chat about this', '', null, false],
   ])
@@ -290,4 +290,18 @@ test('keys: a digit for 1-9; arrows (and Enter) past 9 or for the text option; n
   expect(keysFor({ cursor: 4 }, { n: 2, input: true })).toEqual(['up', 'up'])
   expect(keysFor({ cursor: 3 }, { n: 3, input: true })).toEqual([])
   expect(keysFor({ cursor: null }, { n: 3, input: true })).toBe(null)
+})
+
+test('dialog: the question key holds while the focus moves, and changes with the command or the choices', () => {
+  const ask = (cmd: string, focus = 1) => [RULE, ' Bash command', '', `   ${cmd}`, '   Run it', '', ' Do you want to proceed?', ` ${focus === 1 ? '❯' : ' '} 1. Yes`, ` ${focus === 2 ? '❯' : ' '} 2. No`, '', ' Esc to cancel'].join('\n')
+  const key = (t: string) => questionKey(parseDialog(t))
+  expect(key(ask('ls'))).toBe(key(ask('ls', 2)))
+  expect(key(ask('ls'))).not.toBe(key(ask('git push --force')))
+  expect(key(single)).not.toBe(key(single.replace('Per node', 'Per page')))
+  expect(key('nothing here')).toBe('')
+  // The free-text row reads differently once it's focused or typed in; a wide line above changes how a label wraps.
+  const typed = single.replace('Type something.', 'Type something')
+  expect(typed).not.toBe(single)
+  expect(key(typed)).toBe(key(single))
+  expect(key('x'.repeat(200) + '\n' + single)).toBe(key(single))
 })

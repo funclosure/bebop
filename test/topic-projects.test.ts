@@ -37,6 +37,13 @@ test('a topic left out of the list keeps its project and is marked closed; listi
   expect([back.project, back.lane, back.closed]).toEqual(['Grove', 'you', undefined])
 })
 
+test('a topic without a project is marked closed too', async () => {
+  await send({ text: 'x', thread: 'loose-end' })
+  await post('/agent/topics', [{ id: 'loose-end', title: 'Loose end', lane: 'you' }])
+  expect((await topic('loose-end')).closed).toBeUndefined()
+  await post('/agent/topics', [])
+  expect(await topic('loose-end')).toMatchObject({ project: null, closed: true })
+})
 test('a project conversation is never closed, whatever the list says', async () => {
   await send({ text: 'in the project conversation', thread: 'project-orchard' })
   await post('/agent/topics', [{ id: 'project-orchard', title: 'Orchard', lane: 'you', project: 'orchard' }])

@@ -4,9 +4,14 @@ import { marked } from './vendor/marked.js'
 import DOMPurify from './vendor/purify.js'
 import { S } from './strings.js'
 import { parseAnsi, layoutScreen, spanCss, diffBlocks, fleetCounts, findLinks, projectThread, newProjectThread, projectOfThread, validPeer, addressed, unaddressed } from './term.js'
-import { parseDialog, keysFor, cardable } from './dialog.js'
+import { parseDialog, keysFor, cardable, questionKey } from './dialog.js'
 import { workingLine, picturesOf, inputBox } from './session.js'
 import { postLimiter } from './limits.js'
+import { createOutbox, blobStore } from './outbox.js'
+import { findPlaces } from './find.js'
+import { findTopics, hashAt, nameFor, refsIn, splitRefs } from './refs.js'
+import { createAnchor } from './anchor.js'
+import { createNeeds, localNeeds } from './needs.js'
 import { markDataUrl, markParams, ORIGINAL_SEED, initials } from './mark.js'
 
 const $ = id => document.getElementById(id)
@@ -26,9 +31,25 @@ const h = (tag, attrs = {}, ...kids) => {
 marked.setOptions({ gfm: true, breaks: true })
 DOMPurify.addHook('afterSanitizeAttributes', node => {
   if (node.tagName === 'A') { node.setAttribute('target', '_blank'); node.setAttribute('rel', 'noopener noreferrer') }
+  if (node.tagName === 'INPUT') { node.setAttribute('type', 'checkbox'); node.setAttribute('disabled', '') } // a task list's box
+  // A picture from another site loads only with a tap: loading it alone tells that site what's in its address.
+  if (node.tagName === 'IMG') {
+    const src = node.getAttribute('src') ?? ''
+    if (/^(\.?\/)?(files|icons|api)\//.test(src)) return
+    const host = /^https?:\/\/([^/?#]+)/i.exec(src)?.[1]
+    const link = host ? h('a', { href: src, target: '_blank', rel: 'noopener noreferrer' }, S.remoteImage(node.getAttribute('alt'), host)) : document.createTextNode(node.getAttribute('alt') ?? '')
+    node.replaceWith(link)
+  }
 })
-const md = text => DOMPurify.sanitize(marked.parse(text ?? ''))
-const mdInline = text => DOMPurify.sanitize(marked.parseInline(text ?? ''))
+// Only what Markdown makes. A message is often quoted text: with styles, classes or form fields it
+// could redraw the app around it, down to what an approval says.
+const MD_ALLOWED = {
+  ALLOWED_TAGS: ['a', 'b', 'blockquote', 'br', 'code', 'del', 'details', 'em', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'i', 'img', 'input', 'kbd', 'li', 'mark', 'ol', 'p', 'pre', 's', 'strong', 'sub', 'summary', 'sup', 'table', 'tbody', 'td', 'th', 'thead', 'tr', 'u', 'ul'],
+  ALLOWED_ATTR: ['href', 'src', 'alt', 'title', 'align', 'start', 'checked', 'disabled', 'type', 'open'],
+  ALLOW_DATA_ATTR: false, ALLOW_ARIA_ATTR: false,
+}
+const md = text => DOMPurify.sanitize(marked.parse(text ?? ''), MD_ALLOWED)
+const mdInline = text => DOMPurify.sanitize(marked.parseInline(text ?? ''), MD_ALLOWED)
 // A Copy button on each code block (titles, descriptions, commands to paste elsewhere).
 function addCopyButtons(el) {
   for (const pre of el.querySelectorAll('pre')) {
@@ -63,6 +84,7 @@ const state = {
   threads: [],
   projectIcons: {},       // lowercase project name -> icon url, for projects with no peer
   generalUnread: 0,
+  generalLast: 0, // when the agent last wrote without a topic
   msgs: new Map(),        // id -> message (current view)
   nodes: new Map(),       // id -> element
   oldest: 0, newest: 0, hasMore: true, loadingOlder: false,
@@ -70,12 +92,16 @@ const state = {
   // date or to an old quote): newer pages load on scroll down, live messages wait in skipped.
   atLatest: true, loadingNewer: false, skipped: new Map(),
   replyTo: null,
+  to: null, // in All: the topic picked for the next message
   atts: [],
   newCount: 0,
   composing: false,
   viewerOpen: false,
-  qstate: new Map(),
-  outbox: store.get('outbox', []),
+  qstate: new Map(store.get('card-answers', [])),
+  // Which load the list on screen belongs to: a new one for every topic opened and every window of
+  // history. Whatever comes back for an older one is dropped (see loadLatest).
+  load: 0,
+  loadFailed: false,
 }
 
 const list = $('list'), messagesEl = $('messages'), input = $('input')
@@ -83,12 +109,16 @@ const list = $('list'), messagesEl = $('messages'), input = $('input')
 // ---------- api ----------
 async function api(path, opts = {}) {
   let res
-  try { res = await fetch(path, { ...opts, headers: { 'content-type': 'application/json', ...(opts.headers ?? {}) } }) }
-  catch (e) { if (e?.name !== 'AbortError') setReach(navigator.onLine === false ? 'offline' : 'network'); throw e }
-  setReach(res.status >= 502 && res.status <= 504 ? 'hub' : null) // a proxy's answer: the hub itself is down
-  if (!res.ok) {
+  // A request that never gets an answer (a dead connection after the phone slept) gives up, so what waits on it can go on.
+  const { timeout = 30_000, ...init } = opts
+  try { res = await fetch(path, { signal: AbortSignal.timeout?.(timeout), ...init, headers: { 'content-type': 'application/json', ...(opts.headers ?? {}) } }) }
+  catch (e) { if (e?.name !== 'AbortError') setReach(navigator.onLine === false ? 'offline' : e?.name === 'TimeoutError' ? 'hub' : 'network'); throw e }
+  if (res.ok) setReach(null)
+  else {
     const e = new Error(`HTTP ${res.status}`); e.status = res.status
     e.body = await res.clone().json().catch(() => null)
+    // A proxy's answer means the hub itself is down; one with a code is the hub's own, about a session.
+    setReach(res.status >= 502 && res.status <= 504 && !e.body?.code ? 'hub' : null)
     if (res.status === 401 && !path.startsWith('api/auth/')) showLock()
     throw e
   }
@@ -105,6 +135,7 @@ function setReach(why) {
   const was = reach.down
   reach.down = why
   renderReach()
+  if (state.booted) for (const p of pendingForView()) pendingNode(p.client_id)?.replaceWith(buildPending(p)) // "Sending" or waiting for a connection
   if (was && !why) recoverHub()
 }
 function renderReach() {
@@ -124,14 +155,13 @@ async function retryHub(e) {
 }
 // Back from unreachable: load what never came, then reopen the stream.
 function recoverHub() {
-  if (!state.historyLoaded) loadLatest().catch(() => {})
-  else catchUp()
-  loadThreads(); loadLists(); loadPresence()
+  catchUp()
+  for (const a of state.atts) if (a.status === 'error' && a.net) startUpload(a) // the connection was the trouble
   if (!state.configLoaded) loadConfig()
   if (es?.readyState !== EventSource.OPEN) connect()
   flushOutbox()
 }
-addEventListener('online', () => { if (reach.down) retryHub() })
+addEventListener('online', () => { if (reach.down) retryHub(); if (!lockState.unlocked) readyLock() })
 addEventListener('offline', () => setReach('offline'))
 const qs = o => new URLSearchParams(Object.entries(o).filter(([, v]) => v != null && v !== '')).toString()
 
@@ -142,6 +172,7 @@ const dayKey = ts => new Date(ts).toDateString()
 const isoDay = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 const fmtSize = n => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(0)} KB` : n < 1073741824 ? `${(n / 1048576).toFixed(1)} MB` : `${(n / 1073741824).toFixed(2)} GB`
 const fileUrl = id => `files/${encodeURIComponent(id)}`
+const thumbUrl = (id, w = 480) => `${fileUrl(id)}?w=${w}` // a small copy for a tile (480 or 960); the viewer and Save use the original
 const plain = m => m.body?.text ?? m.body?.prompt ?? m.body?.transcript ?? (m.kind === 'voice' ? `🎙 ${S.voiceNote}` : null) ?? m.body?.questions?.map(q => q.prompt).join(' · ') ?? ''
 const inView = m => m.kind !== 'answer' && m.kind !== 'reaction' && (state.thread == null || m.thread === state.thread)
 
@@ -171,7 +202,7 @@ function renderFiles(m) {
     const n = images.length
     const grid = h('div', { class: `media ${n <= 4 ? 'n' + n : 'many'}` })
     images.forEach((f, i) => grid.append(h('button', { type: 'button', 'aria-label': f.name, onclick: e => { e.stopPropagation(); openViewer(images.map(x => x.id), i) } },
-      h('img', { src: fileUrl(f.id), alt: f.name, loading: 'lazy', decoding: 'async' }))))
+      h('img', { src: thumbUrl(f.id, n === 1 ? 960 : 480), alt: f.name, loading: 'lazy', decoding: 'async' }))))
     out.push(grid)
   }
   // #t= makes iOS draw the first frame instead of a black box; the chip below saves or shares it.
@@ -365,7 +396,19 @@ function renderReactions(m) {
 function renderText(m) {
   // In a project conversation the @peer prefix is for the relay, not for reading.
   const text = m.sender === 'user' && projectOfThread(m.thread) ? unaddressed(m.body.text ?? '') : m.body.text
-  return h('div', { class: 'bubble' }, quoteFor(m), renderFiles(m), text ? renderMarkdownBlock(text, isLong(text)) : null)
+  return h('div', { class: 'bubble' }, quoteFor(m), renderFiles(m), text ? topicLinks(renderMarkdownBlock(text, isLong(text)), m.body.refs) : null)
+}
+/** Topics the user named with "#": their names in the text open them. */
+function topicLinks(block, refs) {
+  if (!refs?.length) return block
+  const walk = document.createTreeWalker(block, NodeFilter.SHOW_TEXT), nodes = []
+  while (walk.nextNode()) if (!walk.currentNode.parentElement.closest('a, code, pre, button')) nodes.push(walk.currentNode)
+  for (const n of nodes) {
+    const parts = splitRefs(n.data, refs)
+    if (parts.some(p => typeof p === 'object')) n.replaceWith(...parts.map(p => typeof p === 'string' ? p
+      : h('button', { type: 'button', class: 'topic-ref', onclick: e => { e.stopPropagation(); openTarget(p.id, null) } }, `#${p.title}`)))
+  }
+  return block
 }
 
 function collapseRuns(lines) {
@@ -392,7 +435,7 @@ function renderProgress(m) {
     card.append(
       h('div', { class: 'head' }, h('span', { class: 'spinner', 'aria-hidden': true }), h('span', { class: 'status' }, lines[0] ?? S.working),
         h('span', { class: 'elapsed', 'data-since': m.ts, title: stalled ? S.stalled : '' }, S.elapsed(Math.floor((Date.now() - m.ts) / 1000)))),
-      steps.length ? h('ul', { class: 'steps' }, steps.map(s => h('li', {}, s))) : null,
+      ...(steps.length ? [h('ul', { class: 'steps' }, steps.map(s => h('li', {}, s)))] : []),
     )
   } else {
     const secs = Math.max(0, Math.floor((lastUpdate - m.ts) / 1000))
@@ -410,12 +453,18 @@ function fmtAnswer(v) {
 
 function qState(m) {
   let st = state.qstate.get(m.id)
-  if (!st) {
+  if (!st?.ans) {
     st = { step: 0, sending: false, ans: {} }
-    for (const q of m.body.questions) st.ans[q.id] = { sel: [], other: '', otherOn: false }
     state.qstate.set(m.id, st)
   }
+  for (const q of m.body.questions) st.ans[q.id] ??= { sel: [], other: '', otherOn: false }
+  if (st.step >= m.body.questions.length) st.step = 0
   return st
+}
+/** What's typed into cards and not sent yet stays on the device, like a draft: a reload doesn't lose it. */
+function saveCards() {
+  const typed = st => !st.sending && (st.note?.trim() || Object.values(st.ans ?? {}).some(a => a.other?.trim()))
+  store.set('card-answers', [...state.qstate].filter(([, st]) => typed(st)).slice(-20))
 }
 const qValid = a => (a.sel.length > 0 && !(a.otherOn && !a.other.trim())) || (a.otherOn && !!a.other.trim())
 
@@ -431,6 +480,7 @@ function closedNote(m) {
 }
 function dismissCard(m) {
   if (!openCard(m)) return
+  needs.answering(m.id, cardTitle(m))
   m.body.resolved = { by: 'user', at: Date.now() }
   state.qstate.delete(m.id)
   replaceNode(m); updateWaiting()
@@ -477,7 +527,7 @@ function renderQuestion(m) {
     const row = h('button', { type: 'button', class: `option${q.multi ? ' multi' : ''}${selected ? ' selected' : ''}`, 'aria-pressed': selected ? 'true' : 'false', onclick: e => { e.stopPropagation(); pick(o.label) } })
     if (o.image) {
       const imgs = q.options.filter(x => x.image).map(x => x.image)
-      row.append(h('span', { class: 'opt-img', role: 'img', onclick: e => { e.stopPropagation(); openViewer(imgs, imgs.indexOf(o.image)) } }, h('img', { src: fileUrl(o.image), alt: o.label, loading: 'lazy' })),
+      row.append(h('span', { class: 'opt-img', role: 'img', onclick: e => { e.stopPropagation(); openViewer(imgs, imgs.indexOf(o.image)) } }, h('img', { src: thumbUrl(o.image, 960), alt: o.label, loading: 'lazy' })),
         h('div', { class: 'head' }, h('span', { class: 'ind' }), textBody))
     } else row.append(h('span', { class: 'ind' }), textBody)
     opts.append(row)
@@ -487,7 +537,7 @@ function renderQuestion(m) {
     a.otherOn = q.multi ? !a.otherOn : true
     if (!q.multi) a.sel = []
     rerender()
-    if (a.otherOn) requestAnimationFrame(() => state.nodes.get(m.id)?.querySelector('.other-input')?.focus())
+    if (a.otherOn) requestAnimationFrame(() => (needs.node(m.id) ?? state.nodes.get(m.id))?.querySelector('.other-input')?.focus())
   } }, h('span', { class: 'ind' }), h('div', { class: 'body' }, h('div', { class: 'label' }, S.other)))
   opts.append(otherRow)
   card.append(opts)
@@ -497,7 +547,7 @@ function renderQuestion(m) {
   const refreshBtn = () => { btn.disabled = st.sending || !qValid(a) }
   if (a.otherOn) {
     const other = h('input', { class: 'other-input', type: 'text', placeholder: S.otherPlaceholder, value: a.other, enterkeyhint: isLast ? 'send' : 'next' })
-    other.addEventListener('input', () => { a.other = other.value; refreshBtn() })
+    other.addEventListener('input', () => { a.other = other.value; saveCards(); refreshBtn() })
     other.addEventListener('keydown', e => {
       if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return
       e.preventDefault(); e.stopPropagation()
@@ -506,6 +556,15 @@ function renderQuestion(m) {
     other.addEventListener('click', e => e.stopPropagation())
     card.append(other)
   }
+  // Several questions: the recommended answer to each one still open, in one tap. It's sent only with Submit.
+  const suggested = q => q.options.find(o => o.recommended)
+  const open = qs.length > 1 ? qs.filter(x => !qValid(st.ans[x.id])) : []
+  const allBtn = open.length > 1 && open.every(suggested) && !st.sending ? h('button', { type: 'button', class: 'text-btn', onclick: e => {
+    e.stopPropagation()
+    for (const x of open) Object.assign(st.ans[x.id], { sel: [suggested(x).label], otherOn: false })
+    st.step = qs.length - 1
+    rerender()
+  } }, S.useRecommended) : null
   btn.onclick = async e => {
     e.stopPropagation()
     if (!isLast) { st.step++; rerender(); return }
@@ -518,13 +577,26 @@ function renderQuestion(m) {
       answers[x.id] = other ? (v.sel.length ? [...v.sel, `${S.other}: ${other}`] : { other }) : v.sel
     }
     st.sending = true; rerender()
+    needs.answering(m.id, cardTitle(m))
     enqueue({ kind: 'answer', to: m.id, answers })
   }
   refreshBtn()
-  card.append(h('div', { class: 'card-foot' }, btn))
+  card.append(h('div', { class: 'card-foot' }, btn, allBtn))
   return card
 }
 
+function answerApproval(m, answer, choice) {
+  const edited_at = m.edited_at ?? null // the version on screen: the hub refuses it for another one
+  const go = () => {
+    state.qstate.set(m.id, { sending: true, choice }); replaceNode(m)
+    needs.answering(m.id, cardTitle(m))
+    enqueue({ kind: 'answer', to: m.id, edited_at, answers: { approval: [answer] } })
+  }
+  if (!lockState.enabled) go()
+  else stepUp().then(go, e => toast(stepupWhy(e), 4000)) // starts inside the tap
+}
+/** What a card is about, in a line: its topic, else its question. */
+const cardTitle = m => m.thread ? threadTitle(m.thread) : plainPreview(m.body.prompt ?? m.body.questions?.[0]?.header ?? m.body.questions?.[0]?.prompt ?? '')
 function renderApproval(m) {
   const b = m.body
   const card = h('div', { class: 'card approval' }, h('div', { class: 'q-prompt md', html: mdInline(b.prompt) }), b.detail ? h('div', { class: 'detail md', html: md(b.detail) }) : null)
@@ -539,19 +611,33 @@ function renderApproval(m) {
   }
   const st = state.qstate.get(m.id) ?? {}
   card.append(h('div', { class: 'pills-row' }, b.options.map((label, i) => h('button', {
-    type: 'button', class: `pill-btn${i === 0 ? ' primary-pill' : ''}`, disabled: !!st.sending,
+    type: 'button', class: `pill-btn${i === 0 ? ' primary-pill' : ''}${st.choice === label ? ' chosen' : ''}${st.note != null && st.noteFor === label ? ' picked' : ''}`, disabled: !!st.sending,
     onclick: e => {
       e.stopPropagation()
       // Approvals need a fresh Face ID. stepUp() has to start inside this tap, so no await before it.
-      const go = () => {
-        state.qstate.set(m.id, { sending: true }); replaceNode(m)
-        enqueue({ kind: 'answer', to: m.id, answers: { approval: [label] } })
+      // "Change" says what to change first, and both go together: alone it would only stop the work.
+      if (/^change/i.test(label) && st.note != null) { // tapped again: what was written goes, and nothing written closes the line
+        if (st.note.trim()) return answerApproval(m, `${st.noteFor}: ${st.note.trim()}`, st.noteFor)
+        state.qstate.delete(m.id); return replaceNode(m)
       }
-      if (!lockState.enabled) go()
-      else stepUp().then(go, () => toast(S.stepupFailed))
-      if (/^change/i.test(label)) { setReply(m); input.placeholder = S.changeHint; input.focus() }
+      if (/^change/i.test(label)) {
+        state.qstate.set(m.id, { note: '', noteFor: label }); replaceNode(m)
+        return void (needs.node(m.id) ?? state.nodes.get(m.id))?.querySelector('.other-input')?.focus()
+      }
+      answerApproval(m, label, label)
     },
-  }, label))))
+  }, st.choice === label ? `${label} · ${S.sending}` : label))))
+  if (st.note != null && !st.sending) {
+    const go = h('button', { type: 'button', class: 'primary', disabled: !st.note.trim(), onclick: e => { e.stopPropagation(); answerApproval(m, `${st.noteFor}: ${st.note.trim()}`, st.noteFor) } }, S.submit)
+    const note = h('input', { class: 'other-input', type: 'text', placeholder: S.changeHint, value: st.note, enterkeyhint: 'send', onclick: e => e.stopPropagation() })
+    note.addEventListener('input', () => { st.note = note.value; saveCards(); go.disabled = !note.value.trim() })
+    note.addEventListener('keydown', e => {
+      if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return
+      e.preventDefault(); e.stopPropagation()
+      if (!go.disabled) go.click()
+    })
+    card.append(note, h('div', { class: 'card-foot' }, go))
+  }
   return card
 }
 
@@ -655,7 +741,7 @@ function buildNode(m) {
   const content = m.kind === 'question' ? renderQuestion(m) : m.kind === 'approval' ? renderApproval(m) : m.kind === 'progress' ? renderProgress(m) : m.kind === 'voice' ? renderVoice(m) : renderText(m)
   const wrap = h('div', { class: 'bubble-wrap' }, content)
   if (!m.pending) {
-    wrap.append(h('button', { class: 'more-btn', type: 'button', 'aria-label': 'More', onclick: e => { e.stopPropagation(); openSheet(m) } }, '⋯'))
+    wrap.append(h('button', { class: 'more-btn', type: 'button', 'aria-label': S.moreFor(m.sender === 'user' ? S.you : senderOf(m)?.name ?? document.title, timeFmt.format(m.ts)), onclick: e => { e.stopPropagation(); openSheet(m) } }, '⋯'))
     attachGestures(wrap, m)
   }
   el.append(wrap)
@@ -663,7 +749,7 @@ function buildNode(m) {
   if (r) el.append(r)
   if (m.pending) {
     el.classList.add(m.failed ? 'failed' : 'pending')
-    el.append(h('div', { class: 'status-line' }, m.failed ? h('button', { type: 'button', onclick: () => retryOutbox(m.client_id) }, S.notSent) : S.sending))
+    el.append(h('div', { class: 'status-line' }, m.failed ? [h('button', { type: 'button', onclick: () => retryOutbox(m.client_id) }, S.notSent), h('button', { type: 'button', class: 'discard', onclick: () => discardOutbox(m.client_id) }, S.discard)] : m.kind === 'voice' && !m.files.length ? S.sendingVoice : reach.down ? S.waitingToSend : S.sending))
   }
   return el
 }
@@ -683,6 +769,7 @@ function daySep(ts) {
 }
 
 function renderAll() {
+  freshList()
   messagesEl.textContent = ''
   state.nodes.clear()
   let lastDay = null
@@ -698,11 +785,11 @@ function renderAll() {
   $('empty').hidden = sorted.length > 0 || pendingForView().length > 0
   paintEmpty()
   updateWaiting()
+  paintNewLine()
   requestAnimationFrame(() => { topicPin.id = undefined; updatePin() }) // after the list has its place
 }
 
-// Older messages are prepended, not re-rendered: WebKit has no scroll anchoring,
-// so we keep the reader's place by adding the height we inserted.
+// Older messages are prepended, not re-rendered; the reader's place holds (anchor.js).
 function prependOlder(older) {
   if (!older.length) return
   const frag = document.createDocumentFragment()
@@ -714,25 +801,35 @@ function prependOlder(older) {
     state.nodes.set(m.id, n)
     frag.append(n)
   }
-  const before = list.scrollHeight // measure before any DOM change
   const first = messagesEl.firstElementChild
   if (first?.classList.contains('day') && first.dataset.day === lastDay) first.remove()
   messagesEl.prepend(frag)
-  list.scrollTop += list.scrollHeight - before
+  anchor.land()
+  paintNewLine()
   updateWaiting()
 }
 
 function replaceNode(m) {
+  if (isCard(m)) saveCards() // picked, sent or closed
+  needs.redraw(m.id) // the same card in Needs you
   const old = state.nodes.get(m.id)
   if (!old) return
   const n = buildNode(m)
+  keepOpen(old, n)
   old.replaceWith(n)
   state.nodes.set(m.id, n)
+}
+// A message drawn again (an edit, a reaction, a card's next step) keeps what the reader opened in it.
+function keepOpen(old, n) {
+  const a = old.querySelectorAll('details'), b = n.querySelectorAll('details')
+  a.forEach((d, i) => { if (d.open && b[i]) b[i].open = true })
+  const x = old.querySelectorAll('.toggle-more'), y = n.querySelectorAll('.toggle-more')
+  x.forEach((t, i) => { if (t.textContent === S.showLess && y[i]?.textContent === S.showMore) y[i].click() })
 }
 
 function insertNode(m) {
   if (!inView(m) || state.nodes.has(m.id)) return
-  const stick = atBottom() || m.sender === 'user'
+  const stick = anchor.atEnd || atBottom() || m.sender === 'user'
   const n = buildNode(m)
   state.nodes.set(m.id, n)
   const later = [...state.nodes.entries()].filter(([id]) => id > m.id).sort((a, b) => a[0] - b[0])[0]
@@ -750,12 +847,16 @@ function insertNode(m) {
   state.newest = Math.max(state.newest, m.id)
   if (stick) scrollToBottom()
   else if (m.sender === 'agent') { state.newCount++; updateNewPill() }
+  if (m.sender === 'agent' && m.kind !== 'progress') $('say').textContent = `${m.source ?? $('app').dataset.name}: ${(m.body.text ?? m.body.title ?? m.body.questions?.[0]?.prompt ?? '').slice(0, 300)}`
   updateWaiting()
 }
 
 function upsert(m) {
   if (!inView(m)) return
+  if (!state.historyLoaded) { state.msgs.set(m.id, m); return } // the list is still loading: loadLatest draws it with the rest
   const had = state.msgs.has(m.id)
+  // Coming back fetches the recent messages again: one that hasn't changed stays as it is on screen.
+  if (had && JSON.stringify(state.msgs.get(m.id)) === JSON.stringify(m)) return
   if (!had && !state.atLatest && m.id > state.newest) {
     // Reading older history: the gap below isn't loaded, so don't attach this to the window.
     if (!state.skipped.has(m.id) && m.sender === 'agent') { state.newCount++; updateNewPill() }
@@ -775,13 +876,38 @@ function upsert(m) {
 
 // ---------- scrolling ----------
 const atBottom = () => list.scrollHeight - list.scrollTop - list.clientHeight < 80
-function scrollToBottom() { requestAnimationFrame(() => { list.scrollTop = list.scrollHeight; state.newCount = 0; updateNewPill(); markRead() }) }
+function scrollToBottom() {
+  anchor.toEnd() // at once: what grows before the next frame (a picture, the card just sent) is followed too
+  requestAnimationFrame(() => { anchor.toEnd(); state.newCount = 0; updateNewPill(); markRead() })
+}
 function updateNewPill() {
-  const p = $('new-pill')
-  p.hidden = state.atLatest && state.newCount === 0
-  p.textContent = state.newCount ? S.newBelow(state.newCount) : S.jumpLatest
+  const p = $('new-pill'), up = state.atLatest && !state.newCount ? newAbove() : null
+  p.hidden = state.atLatest && state.newCount === 0 && !up
+  p.classList.toggle('up', !!up)
+  p.textContent = up ? S.newAbove(up.n, up.more) : state.newCount ? S.newBelow(state.newCount) : S.jumpLatest
+}
+/** What came since the last look and is above the screen: a view opens at its end, so it would be missed. */
+function newAbove() {
+  if (!newFrom || newFrom.met || newFrom.key !== placeKey() || !state.historyLoaded) return null
+  const fresh = [...state.msgs.values()].filter(m => m.id > newFrom.id && m.sender === 'agent' && state.nodes.has(m.id)).sort((a, b) => a.id - b.id)
+  if (!fresh.length) return null
+  const all = !state.hasMore || state.oldest <= newFrom.id
+  if (all && state.nodes.get(fresh[0].id).getBoundingClientRect().top >= list.getBoundingClientRect().top) { newFrom.met = true; return null }
+  return { n: fresh.length, more: !all, first: fresh[0].id }
+}
+async function goToNew() {
+  const from = newFrom, up = newAbove()
+  if (!up) return
+  if (up.more) { try { if (!await openAt({ around: from.id })) return } catch { return } }
+  const first = [...state.msgs.values()].filter(m => m.id > from.id && m.sender === 'agent' && state.nodes.has(m.id)).sort((a, b) => a.id - b.id)[0]
+  if (!first) return
+  paintNewLine()
+  anchor.to(state.nodes.get(first.id), 110) // the line over it shows, under the topic row
+  from.met = true
+  updateNewPill()
 }
 $('new-pill').onclick = async () => {
+  if ($('new-pill').classList.contains('up')) return goToNew()
   if (state.atLatest) return scrollToBottom()
   await loadLatest()
   scrollToBottom()
@@ -793,12 +919,12 @@ async function jumpTo(id, { smooth = true } = {}) {
   if (state.blank) closeHome()
   let n = state.nodes.get(id)
   if (!n) {
-    try { await openAt({ around: id }) } catch { return }
+    try { if (!await openAt({ around: id })) return } catch { return }
     n = state.nodes.get(id)
     smooth = false
   }
   if (!n) return
-  n.scrollIntoView({ block: 'center', behavior: smooth && !reducedMotion.matches ? 'smooth' : 'auto' })
+  anchor.center(n, smooth && !reducedMotion.matches)
   n.classList.remove('flash')
   void n.offsetWidth // restart the animation if it is already flashing
   n.classList.add('flash')
@@ -806,59 +932,63 @@ async function jumpTo(id, { smooth = true } = {}) {
 }
 
 function updateWaiting() {
+  guessNeeds()
   const waiting = [...state.msgs.values()].filter(m => inView(m) && openCard(m)).sort((a, b) => a.id - b.id)
   const p = $('waiting-pill')
-  p.hidden = waiting.length === 0
-  p.textContent = S.waiting(waiting.length)
-  p.onclick = () => waiting[0] && jumpTo(waiting[0].id)
+  // In All: everything that needs the user, the hub's count. In a topic: its own open cards.
+  const all = state.thread == null, n = all ? needs.items.length : waiting.length
+  p.hidden = n === 0
+  p.classList.toggle('needs', all)
+  p.textContent = all ? S.needYou(n) : S.waitingHere(n)
+  p.onclick = () => all ? openNeeds() : waiting[0] && jumpTo(waiting[0].id)
 }
 
-// Stay pinned to the bottom while late content (images, video posters) grows the list. Away from
-// the bottom, keep the reader's place instead: WebKit has no scroll anchoring (it's off in every
-// engine, .list), so a video above the reader taking its shape, or any late growth up there, would
-// push what they're reading down. `place` is the first node showing at the top of the list and how
-// far its top is below the list's, noted on every scroll; when it has moved, the list follows by
-// the same amount before the next paint.
-let pinned = true
-const place = { node: null, y: 0 }
-function notePlace() {
-  const kids = messagesEl.children, top = list.getBoundingClientRect().top
-  let lo = 0, hi = kids.length - 1, hit = null
-  while (lo <= hi) { // the first node whose bottom is below the list's top
-    const mid = (lo + hi) >> 1
-    if (kids[mid].getBoundingClientRect().bottom > top) { hit = kids[mid]; hi = mid - 1 } else lo = mid + 1
-  }
-  place.node = hit
-  place.y = hit ? hit.getBoundingClientRect().top - top : 0
-}
-function keepPlace() {
-  const n = place.node
-  if (!n?.isConnected) return // the list was redrawn: whatever drew it chose the place
-  const d = n.getBoundingClientRect().top - list.getBoundingClientRect().top - place.y
-  if (Math.abs(d) >= 1) list.scrollTop += d
-}
-// Observing the list too keeps the last message in view when the keyboard shrinks it.
-const pin = new ResizeObserver(() => { if (pinned) list.scrollTop = list.scrollHeight; else keepPlace() })
-pin.observe(messagesEl)
-pin.observe(list)
-pin.observe($('typing'))
-let lastTop = 0
+// The list's place: following the end, or at the message being read (anchor.js).
+const anchor = createAnchor(list, messagesEl, { canFollow: () => state.atLatest })
+anchor.watch($('typing'))
+let shownAt = 0
 list.addEventListener('scroll', () => {
-  const top = list.scrollTop
-  // Scrolled up by the reader (not moved to the end by a list that got shorter): let go of the
-  // bottom at once, so a late video near it doesn't pull them back down while they scroll.
-  const up = top < lastTop - 1 && top < list.scrollHeight - list.clientHeight - 1
-  lastTop = top
-  pinned = state.atLatest && atBottom() && !up
-  notePlace()
+  if (state.thread == null && Date.now() - shownAt > 100) { shownAt = Date.now(); noteShown(); markRead() }
+  if ($('new-pill').classList.contains('up')) updateNewPill()
   if (list.scrollTop < 1200) loadOlder() // early, so the prepend lands well above what the reader sees
   if (!state.atLatest) { if (list.scrollHeight - list.scrollTop - list.clientHeight < 1200) loadNewer(); return }
   if (atBottom()) { if (state.newCount) { state.newCount = 0; updateNewPill() } markRead() }
 }, { passive: true })
 
+// ---------- what's new ----------
+// A line over the first message that came since this view was last read, with when that was. It's
+// set when the view opens or the app comes back, and stays put while messages go on coming in.
+const lastRead = store.get('last-read', {}) // view -> { id: the newest message read, at }
+let newFrom = null
+function noteSeen(key, id, at = Date.now()) { lastRead[key] = { id, at }; store.set('last-read', lastRead) }
+function startNewLine() { const was = lastRead[placeKey()]; newFrom = was ? { key: placeKey(), ...was } : null }
+function paintNewLine() {
+  messagesEl.querySelector('.new-line')?.remove()
+  if (!newFrom || newFrom.key !== placeKey()) return
+  let first = null, before = !state.hasMore
+  for (const m of state.msgs.values()) {
+    if (m.id <= newFrom.id) before = true
+    else if (m.sender === 'agent' && state.nodes.has(m.id) && (!first || m.id < first.id)) first = m
+  }
+  if (first && before) state.nodes.get(first.id).before(h('div', { class: 'new-line', role: 'separator' }, h('span', {}, S.newSince(newFrom.at, Date.now()))))
+}
+
 // ---------- loading ----------
-async function loadLatest() {
-  const page = await api(`api/messages?${qs({ thread: state.thread, limit: 50 })}`)
+// Every load belongs to the view it was started for (state.load): when another topic, or another
+// place in the history, was opened meanwhile, its answer is dropped, never drawn there.
+let loadingView = 0 // the load that is filling the list now
+/** A load that replaces the list failed: the ones it stopped (older, newer) may be asked for again. */
+function loadStopped() { loadingView = 0; state.loadingOlder = state.loadingNewer = false; $('older').textContent = $('newer').textContent = '' }
+const askLatest = () => api(`api/messages?${qs({ thread: state.thread, limit: 50 })}`)
+/** The newest messages (`asked`: the request, already on its way). False when something else was opened meanwhile. */
+async function loadLatest(asked = null) {
+  const mine = loadingView = ++state.load
+  let page
+  try { page = await (asked ?? askLatest()) }
+  catch (e) { if (mine !== state.load) return false; loadStopped(); showLoadFailed(); throw e }
+  if (mine !== state.load) return false
+  loadingView = 0
+  state.loadingOlder = state.loadingNewer = false
   // Anything that arrived live while the page was in flight is newer than the page: keep it.
   const top = page[0]?.id ?? 0
   const live = [...state.msgs.values(), ...state.skipped.values()].filter(m => m.id > top && inView(m))
@@ -873,14 +1003,56 @@ async function loadLatest() {
   state.newCount = 0
   updateNewPill()
   renderAll()
-  pinned = true
-  list.scrollTop = list.scrollHeight
+  anchor.toEnd()
+  updateNewPill()
   markRead()
+  return true
+}
+/** Empties the list for a view that's about to load: at once for the data, so nothing of the last topic
+    can be answered here, and on screen a moment later, so a quick load doesn't blink. */
+let staleTimer
+function clearList() {
+  state.msgs.clear(); state.skipped.clear(); state.nodes.clear()
+  state.oldest = state.newest = 0
+  state.hasMore = false; state.atLatest = true; state.historyLoaded = false; state.loadFailed = false
+  state.loadingOlder = state.loadingNewer = false
+  state.newCount = 0
+  updateNewPill(); updateWaiting()
+  $('older').textContent = $('newer').textContent = ''
+  messagesEl.classList.add('stale'); messagesEl.inert = true
+  clearTimeout(staleTimer)
+  staleTimer = setTimeout(blankList, 120)
+}
+function blankList() {
+  clearTimeout(staleTimer)
+  if (!messagesEl.inert) return
+  freshList()
+  messagesEl.replaceChildren(...pendingForView().map(buildPending))
+  $('empty').hidden = messagesEl.childElementCount > 0 && !state.loadFailed
+  paintEmpty()
+}
+function freshList() { clearTimeout(staleTimer); messagesEl.classList.remove('stale'); messagesEl.inert = false }
+/** The list couldn't be loaded: say so where it would be, with Retry. Messages already on screen stay. */
+function showLoadFailed() {
+  if (state.historyLoaded) return
+  state.loadFailed = true
+  freshList()
+  messagesEl.replaceChildren(...pendingForView().map(buildPending))
+  $('empty').hidden = false
+  paintEmpty()
 }
 
-/** Opens a window in the middle of the history: { around: id } or { date, tz }. */
+/** Opens a window in the middle of the history: { around: id } or { date, tz }. Null when something
+    else was opened meanwhile. */
 async function openAt(params) {
-  const page = await api(`api/messages?${qs({ thread: state.thread, limit: 50, ...params })}`)
+  const mine = loadingView = ++state.load
+  let page
+  try { page = await api(`api/messages?${qs({ thread: state.thread, limit: 50, ...params })}`) }
+  catch (e) { if (mine !== state.load) return null; loadStopped(); showLoadFailed(); throw e }
+  if (mine !== state.load) return null
+  loadingView = 0
+  state.loadingOlder = state.loadingNewer = false
+  state.historyLoaded = true
   state.msgs.clear()
   state.skipped.clear()
   for (const m of page) state.msgs.set(m.id, m)
@@ -889,7 +1061,6 @@ async function openAt(params) {
   state.hasMore = true // loadOlder finds out
   state.atLatest = false
   state.newCount = 0
-  pinned = false
   renderAll()
   updateNewPill()
   void loadNewer() // if the window already reaches the newest message, this says so
@@ -898,10 +1069,12 @@ async function openAt(params) {
 
 async function loadNewer() {
   if (state.loadingNewer || state.atLatest) return
+  const mine = state.load
   state.loadingNewer = true
   $('newer').textContent = S.loadingOlder
   try {
     const page = await api(`api/messages?${qs({ thread: state.thread, after: state.newest, limit: 50 })}`)
+    if (mine !== state.load) return
     const asc = page.reverse().filter(m => !state.msgs.has(m.id))
     for (const m of asc) { state.msgs.set(m.id, m); state.skipped.delete(m.id) }
     if (page.length) state.newest = Math.max(state.newest, page.at(-1).id)
@@ -913,12 +1086,11 @@ async function loadNewer() {
       const late = [...state.skipped.values()].filter(m => m.id > state.newest).sort((a, b) => a.id - b.id)
       state.skipped.clear()
       for (const m of late) upsert(m)
-      state.newCount = 0
+      state.newCount = atPlace?.load === mine ? newBelowPlace() : 0
       updateNewPill()
     }
   } catch {} finally {
-    state.loadingNewer = false
-    $('newer').textContent = ''
+    if (mine === state.load) { state.loadingNewer = false; $('newer').textContent = '' }
   }
 }
 
@@ -948,69 +1120,100 @@ async function jumpToDate(day) {
   const start = new Date(y, mo - 1, d)
   let page
   try { page = await openAt({ date: day, tz: start.getTimezoneOffset() }) } catch { return toast(S.notSent.split(' · ')[0]) }
+  if (!page) return
   const shown = page.filter(inView).sort((a, b) => a.id - b.id)
   const first = shown.find(m => m.ts >= start.getTime()) ?? shown.at(-1)
   if (!first) return
   if (dayKey(first.ts) !== start.toDateString()) toast(S.noneThatDay(dayFmt.format(start)), 3500)
   const sep = messagesEl.querySelector(`.day[data-day="${CSS.escape(dayKey(first.ts))}"]`)
-  ;(sep ?? state.nodes.get(first.id))?.scrollIntoView({ block: 'start' })
+  const n = state.nodes.get(first.id)
+  if (n) anchor.to(n, sep ? n.getBoundingClientRect().top - sep.getBoundingClientRect().top : 0) // with its day line
 }
 
 async function loadOlder() {
   if (state.loadingOlder || !state.hasMore || !state.oldest) return
+  const mine = state.load
   state.loadingOlder = true
   $('older').textContent = S.loadingOlder
   try {
     const page = await api(`api/messages?${qs({ thread: state.thread, before: state.oldest, limit: 50 })}`)
+    if (mine !== state.load) return
     for (const m of page) state.msgs.set(m.id, m)
     if (page.length) state.oldest = page.at(-1).id
     state.hasMore = page.length === 50
     prependOlder(page.filter(inView).reverse())
   } catch {} finally {
-    state.loadingOlder = false
-    $('older').textContent = ''
+    if (mine === state.load) { state.loadingOlder = false; $('older').textContent = '' }
   }
 }
 
-/** After a resume: fetch everything newer than what we have, and refresh the recent window for edits/answers. */
-async function catchUp() {
-  try {
-    if (!state.atLatest) { // reading the middle: the window stays; newer pages load on scroll
-      await loadThreads(); await loadLists(); await loadPresence()
-      return
-    }
+/** After a resume or a reopened stream: fetch everything newer than what we have, and refresh the
+    recent window for edits and answers. Asked again while it runs, it runs once more. */
+let catching = null, catchAgain = false
+function catchUp() {
+  if (catching) { catchAgain = true; return catching }
+  return catching = (async () => {
+    try { do { catchAgain = false; await fillGap() } while (catchAgain) } catch {} finally { catching = null }
+  })()
+}
+async function fillGap() {
+  if (!state.historyLoaded) { if (loadingView !== state.load) await loadLatest() } // one on its way in (a search result, a day) is left alone
+  else if (state.atLatest) { // reading the middle: the window stays; newer pages load on scroll
+    const mine = state.load
     let after = state.newest
     for (let i = 0; i < 10; i++) {
       const page = await api(`api/messages?${qs({ thread: state.thread, after, limit: 200 })}`)
+      if (mine !== state.load) { catchAgain = true; return }
       for (const m of page.reverse()) upsert(m)
       if (page.length < 200) break
       after = page.at(-1).id
     }
     const recent = await api(`api/messages?${qs({ thread: state.thread, limit: 50 })}`)
+    if (mine !== state.load) { catchAgain = true; return }
     for (const m of recent) upsert(m)
-    await loadThreads()
-    await loadLists()
-    await loadPresence()
-  } catch {}
+  }
+  paintNewLine()
+  await loadThreads()
+  await loadLists()
+  await loadPresence()
 }
 
 // ---------- threads ----------
-async function loadThreads() {
-  try {
-    const t = await api('api/threads')
-    setThreads(t)
-  } catch {}
+// One request at a time: what changed while one was on its way is asked for once more after it,
+// so an older list never lands on a newer one.
+let threadsAsked = null, threadsAgain = false, threadsTimer = 0, threadsTag = null, threadsMissed = 0 // the list it has, as the hub named it
+function loadThreads() {
+  if (threadsAsked) { threadsAgain = true; return threadsAsked }
+  clearTimeout(threadsTimer)
+  return threadsAsked = (async () => {
+    try {
+      do {
+        threadsAgain = false
+        const t = await api(`api/threads?${qs({ lean: 1, have: threadsTag })}`, { timeout: 8000 })
+        threadsMissed = 0
+        if (t.same) continue
+        setThreads(t)
+        threadsTag = t.tag
+      } while (threadsAgain)
+    } catch (e) {
+      // Nothing sends the list again by itself. While the stream is closed, or the app is locked, coming back asks.
+      if (e?.status !== 401 && es?.readyState === 1) threadsTimer = setTimeout(loadThreads, [2000, 5000, 15_000][Math.min(threadsMissed++, 2)])
+    }
+    finally { threadsAsked = null }
+  })()
 }
 function setThreads(t) {
   state.threads = t.threads
   for (const x of state.threads) if (x.title === x.id && projectOfThread(x.id)) x.title = S.projectChat
   state.generalUnread = t.general_unread
+  state.generalLast = t.general_last ?? 0
   state.projectIcons = t.projects ?? state.projectIcons
   state.projectLinks = t.project_links ?? state.projectLinks ?? {}
   renderThreads()
   retryBlank()
   // The selected topic was archived, here or from elsewhere: on to the next, or the session.
   if (state.home && wide.matches && !panes.open && isArchived(curTopic()) && !inHome(state.thread)) openHome(state.home)
+  if (state.booted && state.thread == null) markRead() // counts that came after their messages were on screen
 }
 const isArchived = t => t?.state === 'archived'
 const openTopics = () => state.threads.filter(t => !isArchived(t))
@@ -1028,17 +1231,37 @@ function toggleLane(lane) {
   renderNav()
 }
 // A topic can have a task but no messages: show the task's next step and recent log instead.
+// Nothing here yet: what's set up, what isn't, and something to say first.
+async function paintFirstRun(el) {
+  const name = $('app').dataset.name, on = state.listening?.listening
+  const ns = await notifyStatus().catch(() => 'unknown')
+  if ($('empty').hidden || state.thread != null || state.threads.length) return
+  const step = (done, text, how, act) => h('li', { class: done ? 'done' : '' }, h('span', { class: 'step-mark', 'aria-hidden': 'true' }, done ? '✓' : ''), h('span', { class: 'step-main' }, text, how && !done ? h('span', { class: 'set-sub' }, how) : null, h('span', { class: 'say' }, done ? S.stepDone : S.stepOpen)), done ? null : act)
+  const turnOn = h('button', { type: 'button', class: 'pill-btn small', onclick: async () => { await turnOnNotifications(); paintEmpty() } }, S.turnOn)
+  el.classList.add('task')
+  el.replaceChildren(h('h2', {}, S.firstTitle),
+    h('ul', { class: 'first-steps' },
+      step(!reach.down, S.firstHub),
+      step(!!on, S.firstAgent(name), S.firstAgentHow),
+      isIOS ? step(standalone, S.firstInstall, S.firstInstallHow) : null,
+      ns === 'unsupported' ? null : step(ns === 'on', S.firstNotify, ns === 'denied' ? S.deniedHint : ns === 'install' ? S.firstNotifyLater : S.firstNotifyHow, ns === 'off' ? turnOn : null)),
+    h('p', { class: 'empty-note' }, S.firstSay(name)),
+    h('div', { class: 'first-says' }, ...S.firstSays.map(t => h('button', { type: 'button', class: 'pill-btn small', onclick: () => { input.value = t; input.dispatchEvent(new Event('input')); input.focus() } }, t))))
+}
 function paintEmpty() {
   const el = $('empty'), t = state.threads.find(x => x.id === state.thread)
   const known = t && (t.detail || t.history?.length)
-  el.classList.toggle('task', !!known)
+  el.classList.toggle('task', !!known && state.historyLoaded)
   const key = projectOfThread(state.thread)
+  if (state.loadFailed && !reach.down) return el.replaceChildren(h('p', {}, S.loadMessagesFailed), h('button', { type: 'button', class: 'pill-btn small', onclick: () => { state.loadFailed = false; paintEmpty(); openPlace().catch(() => {}) } }, S.retry))
+  if (!state.historyLoaded && !reach.down) return el.replaceChildren(h('span', { class: 'empty-loading' }, S.loading))
   if (!known && reach.down && !state.historyLoaded) return el.textContent = S.hubDownEmpty
+  if (!known && !key && state.thread == null && !state.threads.length) return void paintFirstRun(el)
   if (!known) return el.textContent = key ? S.startPeer(sessionPeer(key) ?? $('app').dataset.name) : S.empty
   el.replaceChildren(
     h('h2', {}, t.title),
-    t.detail ? h('p', {}, h('strong', {}, S.taskNext), t.detail) : null,
-    t.history?.length ? h('ul', {}, ...t.history.map(line => h('li', {}, line))) : null,
+    ...(t.detail ? [h('p', {}, h('strong', {}, S.taskNext), t.detail)] : []),
+    ...(t.history?.length ? [h('ul', {}, ...t.history.map(line => h('li', {}, line)))] : []),
     h('p', { class: 'empty-note' }, S.taskNoMessages))
 }
 // ---------- status and projects ----------
@@ -1046,7 +1269,8 @@ function paintEmpty() {
 // quiet (an empty circle) = nothing happening. Offline sessions are quiet too, with the icon dimmed.
 const DOT_RANK = { red: 0, amber: 1, green: 2, quiet: 3 }
 const worstDot = dots => dots.reduce((a, b) => DOT_RANK[b] < DOT_RANK[a] ? b : a, 'quiet')
-const dotEl = (cls, title, live) => h('span', { class: `state-dot ${cls}${live ? ' live' : ''}`, title })
+// A colour alone says nothing to some: the dot has a word, read out and shown on hover. A quiet one has nothing to say.
+const dotEl = (cls, title, live) => { const word = title ?? S.dotWord[cls]; return h('span', { class: `state-dot ${cls}${live ? ' live' : ''}`, title: word ?? null, role: word ? 'img' : null, 'aria-label': word ?? null }) }
 const topicDotEl = t => { const { dot, live } = topicState(t); return dotEl(dot, undefined, live) }
 const isOffline = st => String(st ?? '').toLowerCase() === 'offline'
 const TOPIC_DOT = { you: 'red', others: 'amber', mine: 'green' }
@@ -1103,10 +1327,6 @@ function projectList() {
   // Most urgent first, then the most recent activity (a message, or a session changing state).
   return [...seen.values()].sort((a, b) => DOT_RANK[a.dot] - DOT_RANK[b.dot] || b.latest - a.latest || a.name.localeCompare(b.name))
 }
-function blockedSessions() {
-  return panes.list.filter(p => stateClass(p.status) === 'red')
-    .map(p => ({ pane: p.id, state: p.status, detail: [S.projectName(p.project ?? p.agent), p.title].join(' · ') }))
-}
 // The peer a project conversation is addressed to: its first live session. The peers list can
 // lag behind herdr, so an "offline" peer still counts while the project has a live pane.
 function sessionPeer(key) {
@@ -1116,7 +1336,7 @@ function sessionPeer(key) {
   return live?.name ?? null
 }
 const needsTopics = () => openTopics().filter(t => topicDot(t) === 'red').sort(byDot)
-const needsCount = () => needsTopics().length + blockedSessions().length
+const needsCount = () => needs.items.length
 
 function projectIcon(p, cls = 'proj-icon') {
   // A project without an icon of its own shows its initials. Only Bebop keeps the mark.
@@ -1258,11 +1478,12 @@ const sameView = (a, b) => a?.kind === b?.kind && a?.key === b?.key
 const curTopic = () => state.threads.find(t => t.id === state.thread)
 function renderSide() {
   const allUnread = state.generalUnread + state.threads.reduce((s, t) => s + t.unread, 0)
-  const onAgent = !state.home && state.thread == null, needs = state.home?.kind === 'needs', n = needsCount()
+  const queue = needs.open, onAgent = !queue && !state.home && state.thread == null, n = needsCount()
   const name = $('app').dataset.name
+  redraw($('side'), () => {
   $('side-pins').replaceChildren(...[
     agentRow(name, onAgent, allUnread > 0 && !onAgent),
-    h('button', { type: 'button', class: `proj${needs ? ' current' : ''}`, 'aria-current': needs ? 'true' : null, onclick: () => openHome({ kind: 'needs' }) },
+    h('button', { type: 'button', class: `proj${queue ? ' current' : ''}`, 'aria-current': queue ? 'true' : null, onclick: () => openNeeds() },
       h('span', { class: 'proj-icon proj-slot' }, dotEl(n ? 'red' : 'quiet')), h('span', { class: 'proj-name' }, S.needsYou), n ? h('span', { class: 'proj-n' }, String(n)) : null),
     panes.on ? sessionsRow() : null].filter(Boolean))
   const inThread = !state.home && curTopic()?.project ? projectKey(curTopic().project) : null
@@ -1272,6 +1493,7 @@ function renderSide() {
     ...list.map(p => projectRow(p, () => openHome({ kind: 'project', key: p.key }), state.home?.key === p.key || inThread === p.key)))] : []),
     ...looseRows(switchThread))
   el.scrollTop = top
+  })
 }
 // "My App: rethink layout" reads as "Rethink layout" under My App's own heading.
 // A topic's title under its project, without the project's name when the title starts with it and a
@@ -1317,7 +1539,7 @@ function newConversationRow(key, pick) {
     h('span', { class: 'home-new-icon', html: ICON_COMPOSE }), S.newConversation)
 }
 // A view's open topics in sort order. Archived ones are never here, so they can't be picked.
-const viewTopics = view => view.kind === 'sessions' ? [] : view.kind === 'needs' ? needsTopics() : openTopics().filter(t => projectKey(filedProject(t)) === view.key).sort(byDot)
+const viewTopics = view => view.kind === 'sessions' ? [] : openTopics().filter(t => projectKey(filedProject(t)) === view.key).sort(byDot)
 // Wide windows, a column open (a project, Needs you, Sessions): ‹ back to All starts the column's
 // header, at the left edge of what's beside the sidebar; the conversation's header has none then.
 const colBack = h('button', { type: 'button', class: 'tb-back col-back', 'aria-label': S.allMessages, title: S.allMessages, onclick: () => switchThread(null) },
@@ -1330,10 +1552,10 @@ function homeNodes(view, pick, term, column = false) {
     return [h('div', { class: 'home-head' }, back, h('h2', {}, S.sessions), shareButton()), ...all.map(sessionItem), all.length ? null : h('p', { class: 'home-empty' }, S.noPanes)].filter(Boolean)
   }
   const p = view.kind === 'project' ? projectList().find(x => x.key === view.key) : null
-  const name = p?.name ?? (view.kind === 'needs' ? S.needsYou : S.projectName(view.key ?? ''))
-  const sessions = view.kind === 'needs' ? blockedSessions() : p?.sessions ?? sessionsOf(view.key)
-  const topics = view.kind === 'needs' ? needsTopics() : p?.topics ?? []
-  const head = h('div', { class: 'home-head' }, back, view.kind === 'needs' ? h('span', { class: 'home-icon proj-slot' }, dotEl('red')) : projectIcon(p ?? { name }, 'home-icon'), h('h2', {}, name),
+  const name = p?.name ?? S.projectName(view.key ?? '')
+  const sessions = p?.sessions ?? sessionsOf(view.key)
+  const topics = p?.topics ?? []
+  const head = h('div', { class: 'home-head' }, back, projectIcon(p ?? { name }, 'home-icon'), h('h2', {}, name),
       view.kind === 'project' ? projectLinkButton(view.key) : null,
       view.kind === 'project' ? projectToolButtons(view.key, name) : null)
   if (view.kind === 'project') attachLinkEditor(head, view.key, name)
@@ -1343,14 +1565,28 @@ function homeNodes(view, pick, term, column = false) {
     // First, under the sessions: reachable without scrolling past every topic (the sheet on the phone, the column on wide).
     view.kind === 'project' ? newConversationRow(view.key, pick) : null,
     h('div', { class: 'home-topics' }, ...topics.map(t => topicItem(t, p, pick, column))),
-    !column && view.kind === 'needs' && !sessions.length && !topics.length ? h('p', { class: 'home-empty' }, S.needsEmpty) : null,
   ].filter(Boolean)
 }
-function renderHome() {
-  if (!state.home) return
-  const el = $('home'), top = el.scrollTop
-  el.replaceChildren(...homeNodes(state.home, switchThread, selectSession, true))
+// Lists beside the conversation are drawn again on every change. Not between a press and its click
+// (the row pressed would be gone, and the click with it), and the row with the focus keeps it.
+let pressed = false, redrawAfter = false
+addEventListener('pointerdown', e => {
+  pressed = e.button === 0 && !e.ctrlKey && !!e.target.closest?.('#side, #home, #topic-bar') // a right click's menu swallows its release
+  if (pressed) { clearTimeout(pressTimer); pressTimer = setTimeout(released, 3000) }
+}, true)
+let pressTimer
+function released() { clearTimeout(pressTimer); pressed = false; if (redrawAfter) { redrawAfter = false; renderNav() } }
+for (const ev of ['pointerup', 'pointercancel']) addEventListener(ev, () => { if (pressed) setTimeout(released, 0) }, true)
+const rowName = b => `${b.tagName}|${b.getAttribute('aria-label') ?? b.querySelector('.proj-name, .home-topic-title, .sess-main > div')?.textContent ?? b.textContent}`
+function redraw(el, draw) {
+  if (pressed) { redrawAfter = true; return }
+  const had = el.contains(document.activeElement) ? rowName(document.activeElement) : null, top = el.scrollTop
+  draw()
   el.scrollTop = top
+  if (had) [...el.querySelectorAll('button, a')].find(b => rowName(b) === had)?.focus({ preventScroll: true })
+}
+function renderHome() {
+  if (state.home) redraw($('home'), () => $('home').replaceChildren(...homeNodes(state.home, switchThread, selectSession, true)))
 }
 function setHome(view) {
   state.home = view
@@ -1359,8 +1595,9 @@ function setHome(view) {
   const u = new URL(location.href)
   u.searchParams.delete('project'); u.searchParams.delete('view')
   if (view?.kind === 'project') u.searchParams.set('project', view.key)
-  if (view?.kind === 'needs' || view?.kind === 'sessions') u.searchParams.set('view', view.kind)
+  if (view?.kind === 'sessions') u.searchParams.set('view', view.kind)
   history.replaceState(null, '', u)
+  if (view) fitTool()
 }
 function setBlank(on) {
   state.blank = on
@@ -1379,7 +1616,7 @@ function firstTopic(view) {
   const topics = viewTopics(view), last = store.get(LAST_TOPIC_KEY, {})[viewKey(view)]
   return (topics.find(t => t.id === last) ?? topics[0])?.id ?? null
 }
-const paneInView = (view, id) => panes.list.some(p => p.id === id && (view.kind === 'sessions' || (view.kind === 'needs' ? p.status === 'blocked' : projectKey(p.project) === view.key)))
+const paneInView = (view, id) => panes.list.some(p => p.id === id && (view.kind === 'sessions' || projectKey(p.project) === view.key))
 // What a view opens on: its remembered session if it's still there, its remembered or first
 // topic, a conversation with its session, or, with no peer to talk to, its terminal.
 function homePick(view) {
@@ -1394,9 +1631,10 @@ function homePick(view) {
 }
 const inHome = id => id != null && !!state.home && (viewTopics(state.home).some(t => t.id === id) || (state.home.kind === 'project' && projectOfThread(id) === state.home.key))
 // A blank view fills in once there is something to show (peers and panes load after threads).
-function retryBlank() { if (state.blank && homePick(state.home) != null) openHome(state.home) }
-function openHome(view) {
+function retryBlank() { if (state.blank && homePick(state.home) != null) openHome(state.home, true) }
+function openHome(view, quiet = false) {
   if (!wide.matches) return openTopicsSheet(view)
+  if (!quiet) needs.hide()
   setHome(view)
   $('home').scrollTop = 0
   const id = homePick(view)
@@ -1492,6 +1730,8 @@ function renderAddress() {
   const key = projectOfThread(state.thread)
   if (key) input.placeholder = S.messagePeer(sessionPeer(key) ?? $('app').dataset.name)
   else if (input.placeholder.startsWith(S.messagePeer(''))) input.placeholder = S.placeholder
+  if (state.to && !openTopics().some(t => t.id === state.to)) state.to = null // archived meanwhile
+  renderTo()
   refreshSend()
 }
 function renderNav() {
@@ -1578,9 +1818,37 @@ const allRow = () => [h('div', { class: 'tb-main static' }, h('img', { class: 't
 // messages with no topic (the agent's main conversation) on the phone. `dir`: the way the list
 // last moved (1: scrolled down, the messages going up; -1: scrolled up). `next`/`since`: the topic
 // waiting to take the row while the list moves, and since when; `rest`: the timer for the list at
-// rest; `stale`: the row's topic changed (its session or next step), repaint it.
-const topicPin = { id: undefined, frame: 0, nodes: null, top: 0, dir: 1, next: undefined, since: 0, rest: 0, stale: false }
-new MutationObserver(() => { topicPin.nodes = null }).observe(messagesEl, { childList: true })
+// rest; `stale`: the row's topic changed (its session or next step), repaint it; `hold`: the topic
+// read at the end of the list, with the messages and the sizes it was read at (topThread).
+const topicPin = { id: undefined, frame: 0, nodes: null, top: 0, dir: 1, next: undefined, since: 0, rest: 0, stale: false, hold: null }
+new MutationObserver(() => { topicPin.nodes = null; paintNames() }).observe(messagesEl, { childList: true })
+// Topic names in the list (Settings → Appearance, off unless chosen): in All, a topic's name stands
+// above its run of messages and stays at the top while they go by, instead of the floating row.
+const namesOn = () => store.get('topic-names', false) === true
+function nameHead(id, sig) {
+  const p = id && topicProjectOf(id)
+  return h('button', { type: 'button', class: `topic-name${id ? '' : ' none'}`, 'data-sig': sig, disabled: !id, onclick: () => switchThread(id) },
+    p ? projectIcon(projectIconFor(p.key, p.name), 'name-icon') : h('img', { class: 'name-icon self-mark', src: 'icons/mark.svg', alt: '' }),
+    h('span', { class: 'name-text' }, id ? threadTitle(id) : S.toNoTopic(agentName())), id ? h('span', { class: 'name-go', html: ICON_CHEVRON_RIGHT }) : null)
+}
+/** Puts each name where it belongs and takes away the others. Run again, it changes nothing. */
+function paintNames() {
+  const on = namesOn() && state.thread == null
+  $('app').classList.toggle('names-on', on)
+  if (!on) { for (const n of messagesEl.querySelectorAll(':scope > .topic-name')) n.remove(); return }
+  let last, head = null, day = null
+  for (const n of [...messagesEl.children]) {
+    if (n.classList.contains('topic-name')) { head?.remove(); head = n; continue }
+    if (!n.classList.contains('msg')) { if (n.classList.contains('day')) day = n; continue }
+    const id = n.dataset.id ? state.msgs.get(Number(n.dataset.id))?.thread ?? null : outbox.list().find(p => p.client_id === n.dataset.client)?.payload.thread ?? null
+    if (id !== last || day) { // after a day line the name comes again: the line cut the run
+      const sig = `${id ?? ''}|${id ? threadTitle(id) : ''}`
+      if (head?.dataset.sig !== sig || head.nextElementSibling !== n) { head?.remove(); n.before(nameHead(id, sig)) }
+    } else head?.remove()
+    last = id; head = null; day = null
+  }
+  head?.remove()
+}
 // A topic row's contents, in a .tb-row inside `host`. The same topic repainted (its session or
 // next step changed): in place, no motion. Another topic: the old row leaves by one edge while the
 // new one comes in by the other, clipped by the host: one push, both rows moving together, so their
@@ -1621,6 +1889,7 @@ const wideBack = h('button', { type: 'button', class: 'tb-back', 'aria-label': S
   backChev())
 function renderTopicBar() {
   const bar = $('topic-bar'), on = state.thread != null, inBar = wide.matches && !state.home
+  if (pressed && on && bar.dataset.topic === state.thread) { redrawAfter = true; return } // as in redraw()
   bar.hidden = !on && !inBar
   bar.classList.toggle('pinned', !on)
   $('app').classList.toggle('in-topic', on)
@@ -1640,6 +1909,7 @@ function renderTopicBar() {
   } else if (!inBar) { bar.replaceChildren(); delete bar.dataset.topic }
   updatePin(topicPin.next !== undefined) // while another topic waits for the list to settle, it keeps waiting
 }
+const PIN_GROW = 120 // px the messages can grow or shrink at the end before the topic is read again: a working card's steps come and go in less
 const PIN_PROBE = 64 // px below the top of the list: the line the row stands over
 // The agent's typing bubble under the last message comes and goes, and its line changes length,
 // with every step the agent takes. At the end of the list the list follows it up and down, so the
@@ -1654,16 +1924,30 @@ function bubbleShift() {
   const without = Math.max(0, list.scrollHeight - room - list.clientHeight) // the end of the list without it
   return Math.max(0, Math.min(room, list.scrollTop - without))
 }
+// The list following its end moves for more than the bubble: a banner over it (the agent asking,
+// not connected, the hub out of reach) and the composer growing (a reply strip) take room from it,
+// and it keeps its end in view, so the messages under the line change with nobody touching it
+// (several at once: over 140 px). So once the topic has been read at the very end, it holds while
+// the list keeps following its end, no message comes or goes, and the screen and the messages keep
+// their size. A scroll away from the end, a message in or out, a new size of the
+// screen (the keyboard, the phone turned, the window or the sidebar), or the messages themselves
+// growing by PIN_GROW or more (a picture loaded, a card answered) reads it again. A working card that
+// is redrawn with each step does not: that swapped the row on every step.
 function topThread() {
   const nodes = topicPin.nodes ??= [...messagesEl.querySelectorAll(':scope > .msg')]
+  const size = `${list.clientWidth}x${Math.round(window.visualViewport?.height ?? innerHeight)}:${nodes.length}:${nodes.at(-1)?.id}`
+  const tall = messagesEl.offsetHeight
+  if (anchor.atEnd && topicPin.hold?.size === size && Math.abs(topicPin.hold.tall - tall) < PIN_GROW) return topicPin.hold.topic
   const y = list.getBoundingClientRect().top + PIN_PROBE - bubbleShift()
   let lo = 0, hi = nodes.length - 1, hit = -1
   while (lo <= hi) { // the first message whose bottom is below the probe line
     const mid = (lo + hi) >> 1
     if (nodes[mid].getBoundingClientRect().bottom > y) { hit = mid; hi = mid - 1 } else lo = mid + 1
   }
-  if (hit < 0) return null
-  return state.msgs.get(Number(nodes[hit].dataset.id))?.thread ?? null
+  const topic = hit < 0 ? null : state.msgs.get(Number(nodes[hit].dataset.id))?.thread ?? null
+  const atEnd = anchor.atEnd && list.scrollHeight - list.scrollTop - list.clientHeight < 2
+  topicPin.hold = atEnd ? { size, tall, topic } : null
+  return topic
 }
 // While the list moves, the row waits for it to settle: another topic takes it once the list has
 // been still for PIN_REST ms, or, in a long scroll, once that topic has stayed under the line for
@@ -1673,7 +1957,7 @@ function topThread() {
 const PIN_REST = 180, PIN_HOLD = 600
 function updatePin(moving = false) {
   const el = $('topic-pin'), all = state.thread == null && !state.home
-  const top = all ? topThread() : null // the topic under the line
+  const top = all && !namesOn() ? topThread() : null // the topic under the line; with names in the list, they say it
   let id = top // the one the row shows
   clearTimeout(topicPin.rest)
   if (wide.matches) el.hidden = true
@@ -1723,19 +2007,62 @@ function openTopicMenu(cur, p) {
 
 // There is no chip row or context line any more: the topic bar names the topic (and in All the
 // topic of the message at the top), and the name button (the sidebar on wide windows) lists them.
+// Back and Forward in a wide window go between the places you were: a topic, a session, a project,
+// Needs you. (On the phone a swipe from the edge would do it by accident.) A place is noted once a
+// move has settled, so a move that passes through another place leaves one step.
+const trail = { timer: 0, at: null, going: false }
+const placeNow = () => ({ thread: state.thread ?? null, home: state.home, pane: panes.open ? panes.id : null, needs: needs.open })
+function noteTrail() {
+  if (!state.booted || !wide.matches) return
+  clearTimeout(trail.timer)
+  trail.timer = setTimeout(() => {
+    if (trail.going) return
+    const place = placeNow(), sig = JSON.stringify(place), last = trail.at
+    if (last?.sig === sig) return
+    trail.at = { place, sig, url: location.href }
+    if (!last) return history.replaceState({ place }, '')
+    history.replaceState({ place: last.place }, '', last.url) // each move rewrote the address in place: put the last one's back
+    history.pushState({ place }, '', trail.at.url)
+  }, 150)
+}
+addEventListener('popstate', async e => {
+  const place = e.state?.place
+  if (!place || !wide.matches || !state.booted) return
+  clearTimeout(trail.timer)
+  trail.going = true
+  try {
+    closeForMove()
+    needs.hide()
+    if (JSON.stringify(place.home) !== JSON.stringify(state.home)) setHome(place.home)
+    setBlank(false)
+    if (panes.open || place.thread !== state.thread) await switchThread(place.thread)
+    if (JSON.stringify(place.home) !== JSON.stringify(state.home)) setHome(place.home) // the topic under a session may have closed the column
+    if (place.needs) openNeeds()
+    else if (place.pane && panes.list.some(p => p.id === place.pane)) selectSession(place.pane)
+    renderThreads()
+  } finally {
+    const now = placeNow()
+    trail.at = { place: now, sig: JSON.stringify(now), url: location.href }
+    history.replaceState({ place: now }, '')
+    trail.going = false
+  }
+})
+const closeForMove = () => { if (search.open) closeSearch(); for (const s of [...openSheets]) s.hide() }
 function renderThreads() {
-  const allUnread = state.generalUnread + state.threads.reduce((s, t) => s + t.unread, 0)
   syncTool()
+  if (namesOn()) paintNames() // a topic may have a new title
+  noteTrail()
   if (archivedSheet.open) renderArchived()
   renderNav()
   renderAddress()
   if (!$('empty').hidden) paintEmpty()
-  if (navigator.setAppBadge) (allUnread ? navigator.setAppBadge(allUnread) : navigator.clearAppBadge?.())?.catch?.(() => {})
+  if (navigator.setAppBadge) (needsCount() ? navigator.setAppBadge(needsCount()) : navigator.clearAppBadge?.())?.catch?.(() => {})
 }
 
 async function setArchived(t, on, { quiet = false } = {}) {
   try {
-    setThreads(await api(`api/threads/${encodeURIComponent(t.id)}/${on ? 'archive' : 'unarchive'}`, { method: 'POST' }).then(() => api('api/threads')))
+    await api(`api/threads/${encodeURIComponent(t.id)}/${on ? 'archive' : 'unarchive'}`, { method: 'POST' })
+    await loadThreads()
   } catch { return toast(`${S.notSent.split(' · ')[0]}`) }
   if (quiet && !on && wide.matches && state.home) switchThread(t.id) // undo: back to where it was
   if (!quiet) toast(on ? S.archivedToast(t.title) : S.unarchivedToast(t.title), 4000, { label: S.undo, run: () => { $('toast').hidden = true; setArchived(t, !on, { quiet: true }) } })
@@ -1772,7 +2099,7 @@ function renderSheet() {
     const list = projectList()
     el.replaceChildren(
       h('div', { class: 'sheet-chips' },
-        h('button', { type: 'button', class: 'needs-chip', onclick: () => showSheet({ kind: 'needs' }) }, dotEl(n ? 'red' : 'quiet'), `${S.needsYou}${n ? ` ${n}` : ''}`),
+        h('button', { type: 'button', class: 'needs-chip', onclick: () => openNeeds() }, dotEl(n ? 'red' : 'quiet'), `${S.needsYou}${n ? ` ${n}` : ''}`),
         h('button', { type: 'button', class: 'needs-chip all-chip', onclick: () => showSheet({ kind: 'all' }) }, h('span', { class: 'all-chip-icon', html: ICON_LIST }), S.allTopics(all))),
       ...list.map(p => projectRow(p, () => showSheet({ kind: 'project', key: p.key }), false)),
       ...looseRows(pickTopic))
@@ -1782,20 +2109,38 @@ function renderSheet() {
 // All topics: every open topic, the most urgent first, each with its project's icon, its title
 // and one line of "project · next step"; the one being read is marked.
 function allTopicsNodes(pick) {
-  const list = [...openTopics()].sort(byDot)
-  return [
-    h('div', { class: 'home-head' }, h('h2', {}, S.allTopics(list.length))),
-    h('div', { class: 'home-topics all-topics' }, ...list.map(t => {
+  const all = [...openTopics()].sort(byDot)
+  // What nobody has written in for three weeks folds away at the end, unless something in it waits.
+  const asked = new Set(needs.items.map(x => x.message?.thread)), before = Date.now() - QUIET_MS
+  const quiet = all.filter(t => wrote(t) > 0 && wrote(t) < before && !t.unread && !asked.has(t.id) && t.id !== state.thread), away = new Set(quiet)
+  const rows = list => h('div', { class: 'home-topics all-topics' }, ...list.map(t => {
       const p = topicProjectOf(t.id), cur = t.id === state.thread
       const icon = p ? projectIcon(projectIconFor(p.key, p.name), 'all-icon') : h('span', { class: 'all-icon proj-slot' })
       return h('div', { class: 'topic-row' },
         h('button', { type: 'button', class: `home-topic all-topic${t.unread > 0 ? ' unread' : ''}${cur ? ' current' : ''}`, 'aria-current': cur ? 'true' : null, onclick: () => pick(t.id) },
           icon,
           h('span', { class: 'home-topic-main' }, h('span', { class: 'home-topic-title' }, t.title),
-            [p?.name, t.detail].some(Boolean) ? h('span', { class: 'home-topic-next one-line' }, [p?.name, t.detail].filter(Boolean).join(' · ')) : null),
+            h('span', { class: 'home-topic-next one-line' }, [wrote(t) ? agoText(Date.now() - wrote(t)) : null, p?.name, t.detail].filter(Boolean).join(' · '))),
           topicDotEl(t)))
-    })),
-  ]
+    }))
+  return [
+    h('div', { class: 'home-head' }, h('h2', {}, S.allTopics(all.length))),
+    rows(all.filter(t => !away.has(t))),
+    quiet.length ? h('details', { class: 'quiet-topics', open: quietOpen.on, ontoggle: e => { quietOpen.on = e.target.open } }, h('summary', {}, S.quietTopics(quiet.length)),
+      quiet.length > 1 ? h('button', { type: 'button', class: 'pill-btn small', onclick: () => archiveAll(quiet) }, S.archiveAll(quiet.length)) : null,
+      rows(quiet)) : null,
+  ].filter(Boolean)
+}
+const wrote = t => t.last ?? t.updated // its last message; the agent's lists touch `updated` without one
+const QUIET_MS = 21 * 86_400_000, quietOpen = { on: false }
+async function archiveAll(list, on = true) {
+  const send = t => api(`api/threads/${encodeURIComponent(t.id)}/${on ? 'archive' : 'unarchive'}`, { method: 'POST' })
+  const done = []
+  let failed = false
+  try { for (const t of list) { await send(t); done.push(t) } } catch { failed = true }
+  await loadThreads()
+  if (!done.length) { if (failed) toast(S.archiveFailed) }
+  else if (on || failed) toast(failed ? S.archivedSome(done.length, list.length, on) : S.archivedAll(done.length), 10_000, { label: S.undo, run: () => { $('toast').hidden = true; void archiveAll(done, !on) } })
 }
 function showSheet(view) {
   sheetView = view
@@ -1811,23 +2156,24 @@ function openTopicsSheet(view = null) {
 $('topics-back').onclick = () => showSheet(null)
 
 async function switchThread(id, { load = true } = {}) {
-  saveDraft()
+  leaveResults()
+  needs.hide()
+  parkDraft()
   notePlaceOf()
   if (panes.open && wide.matches) closePanes()
   if (state.home && !inHome(id)) setHome(null)
   else if (state.home) rememberTopic(state.home, id)
   if (state.blank) setBlank(false)
   state.thread = id
-  state.newCount = 0
-  updateNewPill()
-  clearReply()
+  state.load++
+  clearList()
   const u = new URL(location.href)
   if (id) u.searchParams.set('thread', id); else u.searchParams.delete('thread')
   u.hash = ''
   history.replaceState(null, '', u)
   renderThreads()
-  restoreDraft()
-  if (load) await openPlace()
+  takeDraft()
+  if (load) await openPlace().catch(() => {}) // it says so in the list, with Retry
   renderPresence()
 }
 
@@ -1835,123 +2181,204 @@ async function switchThread(id, { load = true } = {}) {
 // list and how far below the list's top it sat. Leaving a view notes it and coming back opens
 // there, so going into a topic and back to All finds All where it was, and the topic too. A view
 // left at its newest message keeps no place: it opens at the newest, with what came in since.
-const places = new Map()
-const placeKey = () => state.thread ?? '*'
-function topMessage() {
-  const nodes = messagesEl.querySelectorAll('.msg[data-id]'), top = list.getBoundingClientRect().top
-  let lo = 0, hi = nodes.length - 1, hit = null
-  while (lo <= hi) { // the first message whose bottom is below the list's top
-    const mid = (lo + hi) >> 1
-    if (nodes[mid].getBoundingClientRect().bottom > top) { hit = nodes[mid]; hi = mid - 1 } else lo = mid + 1
-  }
-  return hit ? { id: Number(hit.dataset.id), y: hit.getBoundingClientRect().top - top } : null
+// They're kept on the device too, for two hours: iOS ends an app it needs the room of, and coming
+// back a moment later shouldn't lose the page.
+const PLACE_KEEP_MS = 2 * 3600_000
+const places = new Map(store.get('places', []).filter(([, p]) => Date.now() - p.at < PLACE_KEEP_MS))
+function keepPlaces() {
+  if (state.booted) notePlaceOf()
+  store.set('places', [...places].slice(-30).map(([k, p]) => [k, { ...p, at: Date.now() }]))
 }
+addEventListener('pagehide', keepPlaces)
+document.addEventListener('visibilitychange', () => { if (document.hidden) keepPlaces() })
+const placeKey = () => state.thread ?? '*'
 function notePlaceOf() {
   if (!state.historyLoaded) return
-  const at = state.atLatest && atBottom() ? null : topMessage()
+  const at = state.atLatest && (anchor.atEnd || atBottom()) ? null : anchor.place
   if (at) places.set(placeKey(), at)
   else places.delete(placeKey())
 }
+/** How far All has been seen, and when: up to the first message that's still unread above (and to just before it came), so the next look still offers it. */
+function seenUpTo({ hi, upTo }) {
+  if (newFrom?.key !== '*') return { id: hi }
+  const read = m => Math.max(upTo.get(m.thread ?? '') ?? 0, readUpTo.get(m.thread ?? '') ?? 0) >= m.id
+    || !((m.thread ? state.threads.find(t => t.id === m.thread)?.unread : state.generalUnread) > 0)
+  // Not all of it is loaded: a topic written in since, and not read, has one further up.
+  if (state.hasMore && state.oldest > newFrom.id && (openTopics().some(t => t.unread > 0 && !upTo.has(t.id) && (t.last ?? 0) > newFrom.at)
+    || state.generalUnread > 0 && !upTo.has('') && state.generalLast > newFrom.at)) return newFrom
+  const first = [...state.msgs.values()].filter(m => m.sender === 'agent' && m.id > newFrom.id && m.id < hi && !read(m)).reduce((a, m) => (!a || m.id < a.id ? m : a), null)
+  return first ? { id: first.id - 1, at: first.ts - 1 } : { id: hi }
+}
+let atPlace = null // { load, id }: opened at a kept place; what's newer than `id` and below the screen is counted once it's here
+const newBelowPlace = () => {
+  const end = list.getBoundingClientRect().bottom
+  return [...state.msgs.values()].filter(m => m.id > atPlace.id && m.sender === 'agent' && state.nodes.get(m.id)?.getBoundingClientRect().top >= end - 24).length
+}
 async function openPlace() {
-  const at = places.get(placeKey()), thread = state.thread
+  startNewLine()
+  const at = places.get(placeKey())
   if (!at) return loadLatest()
-  try { await openAt({ around: at.id }) } catch { return loadLatest() }
-  if (state.thread !== thread) return // switched again while it loaded
+  try { if (!await openAt({ around: at.id })) return } catch { return loadLatest() } // null: something else was opened while it loaded
   const n = state.nodes.get(at.id)
   if (!n) { places.delete(placeKey()); return loadLatest() } // gone (deleted, or no longer in this view)
-  list.scrollTop += n.getBoundingClientRect().top - list.getBoundingClientRect().top - at.y
-  notePlace()
+  anchor.to(n, at.y)
+  atPlace = newFrom && { load: state.load, id: newFrom.id }
 }
 
 let readTimer
+const readUpTo = new Map() // view -> the last message sent as read
 function markRead() {
   if (document.hidden || state.blank || (panes.open && wide.matches)) return // the conversation is covered: nothing was read
   clearTimeout(readTimer)
   readTimer = setTimeout(async () => {
+    if (!state.historyLoaded) return // another topic is on its way in: this one's messages are gone
+    if (state.thread == null) return void readShown()
     const last = Math.max(0, ...[...state.msgs.values()].filter(m => m.sender === 'agent').map(m => m.id))
+    const key = state.thread
     if (!last) return
+    noteSeen(key, last)
+    if (readUpTo.get(key) >= last) return // nothing new since this view was last read
     try {
-      await api('api/read', { method: 'POST', body: JSON.stringify({ thread: state.thread ?? '*', last_id: last }) })
-      if (state.thread == null) { state.generalUnread = 0; state.threads.forEach(t => (t.unread = 0)) }
-      else { const t = state.threads.find(x => x.id === state.thread); if (t) t.unread = 0 }
+      await api('api/read', { method: 'POST', body: JSON.stringify({ thread: key, last_id: last }) })
+      readUpTo.set(key, last)
+      if (key !== state.thread) return
+      const t = state.threads.find(x => x.id === key)
+      if (t) t.unread = 0
       renderThreads()
     } catch {}
   }, 400)
 }
+// All shows every topic, but being open isn't having been read: a topic there is read as far as its
+// messages have been on the screen (at rest or scrolled past). The rest keeps its unread mark.
+let shown = null // since the last mark: the newest id that was on the screen, and the newest agent message of each topic that was
+function noteShown() {
+  if (state.thread != null || document.hidden || state.blank || needs.open || search.open || (panes.open && !state.home) || !state.historyLoaded) return
+  const r = list.getBoundingClientRect(), nodes = topicPin.nodes ??= [...messagesEl.querySelectorAll(':scope > .msg')]
+  const firstBelow = y => { let lo = 0, hi = nodes.length; while (lo < hi) { const mid = (lo + hi) >> 1; if (nodes[mid].getBoundingClientRect().bottom > y) hi = mid; else lo = mid + 1 } return lo }
+  // A message counts once its beginning has been in view or, scrolled up to, its end.
+  const ids = nodes.slice(firstBelow(r.top + 24), firstBelow(r.bottom - 24) + 1).filter(n => n.getBoundingClientRect().top < r.bottom - 24).map(n => Number(n.dataset.id)).filter(Boolean)
+  if (!ids.length) return
+  shown ??= { hi: 0, upTo: new Map() }
+  for (const id of ids) {
+    const m = state.msgs.get(id)
+    shown.hi = Math.max(shown.hi, id)
+    if (m?.sender === 'agent') shown.upTo.set(m.thread ?? '', Math.max(id, shown.upTo.get(m.thread ?? '') ?? 0))
+  }
+}
+async function readShown() {
+  noteShown()
+  const seen = shown; shown = null
+  if (!seen) return
+  const upTo = seen.upTo, was = lastRead['*'], mark = seenUpTo(seen)
+  if (!was || mark.id > was.id) noteSeen('*', mark.id, mark.at)
+  else if (state.atLatest && state.newest <= was.id) noteSeen('*', was.id) // nothing new since: the time moves on
+  const unread = id => (id ? state.threads.find(t => t.id === id)?.unread : state.generalUnread) > 0
+  for (const [thread, last_id] of upTo) {
+    if (!unread(thread) || readUpTo.get(thread) >= last_id) continue
+    try { await api('api/read', { method: 'POST', body: JSON.stringify({ thread: thread || null, last_id }) }); readUpTo.set(thread, last_id) } catch { return }
+  } // the hub answers with the new counts, to every device
+}
 
 // ---------- outbox (offline queue, idempotent via client_id) ----------
-const saveOutbox = () => { store.set('outbox', state.outbox); renderSide() }
 const shownPending = k => k === 'text' || k === 'voice'
-const pendingForView = () => state.outbox.filter(p => shownPending(p.payload.kind) && (state.thread == null || p.payload.thread === state.thread))
+const pendingForView = () => outbox.list().filter(p => shownPending(p.payload.kind) && (state.thread == null || p.payload.thread === state.thread))
+const pendingNode = id => messagesEl.querySelector(`[data-client="${CSS.escape(id)}"]`)
+const removePending = id => pendingNode(id)?.remove()
 function buildPending(p) {
   const kind = p.payload.kind
-  const body = kind === 'voice' ? { files: p.payload.files, duration: p.payload.duration } : { text: p.payload.text }
+  const body = kind === 'voice' ? { files: p.payload.files, duration: p.payload.duration } : { text: p.payload.text, refs: p.payload.refs }
   const m = { id: `c-${p.client_id}`, client_id: p.client_id, ts: p.ts, sender: 'user', kind, thread: p.payload.thread, body, files: p.files ?? [], reactions: [], reply_preview: p.reply_preview, pending: true, failed: p.failed }
   const n = buildNode(m)
   n.dataset.client = p.client_id
   return n
 }
-function enqueue(payload, extra = {}) {
-  const item = { client_id: crypto.randomUUID(), ts: Date.now(), payload, ...extra }
-  item.payload.client_id = item.client_id
-  state.outbox.push(item)
-  saveOutbox()
-  if (shownPending(payload.kind)) { $('empty').hidden = true; messagesEl.append(buildPending(item)); scrollToBottom() }
-  flushOutbox()
-}
-function removePending(client_id) { messagesEl.querySelector(`[data-client="${CSS.escape(client_id)}"]`)?.remove() }
-function retryOutbox(client_id) {
-  const p = state.outbox.find(x => x.client_id === client_id)
-  if (!p) return
-  p.failed = false; saveOutbox()
-  const old = messagesEl.querySelector(`[data-client="${CSS.escape(client_id)}"]`)
-  old?.replaceWith(buildPending(p))
-  flushOutbox()
-}
-
-let flushing = false, backoff = 1000, flushTimer
-async function flushOutbox() {
-  if (flushing) return
-  flushing = true
-  clearTimeout(flushTimer)
-  try {
-    for (const p of [...state.outbox]) {
-      if (p.failed) continue
-      try {
-        const res = await api('api/messages', { method: 'POST', body: JSON.stringify(p.payload) })
-        state.outbox = state.outbox.filter(x => x.client_id !== p.client_id); saveOutbox()
-        removePending(p.client_id)
-        if (res?.id) upsert(res)
-        if (res?.thread && !state.threads.some(t => t.id === res.thread)) loadThreads() // a new conversation is a new topic
-        backoff = 1000
-      } catch (e) {
-        if (e.status === 401) break // locked: kept for after the unlock
-        if (e.status === 409 && p.payload.kind === 'answer') {
-          state.outbox = state.outbox.filter(x => x.client_id !== p.client_id); saveOutbox()
-          state.qstate.delete(p.payload.to); catchUp()
-        } else if (e.status >= 400 && e.status < 500) {
-          if (shownPending(p.payload.kind)) {
-            p.failed = true; saveOutbox()
-            messagesEl.querySelector(`[data-client="${CSS.escape(p.client_id)}"]`)?.replaceWith(buildPending(p))
-          } else {
-            state.outbox = state.outbox.filter(x => x.client_id !== p.client_id); saveOutbox()
-            if (p.payload.to) { state.qstate.delete(p.payload.to); const m = state.msgs.get(p.payload.to); if (m) replaceNode(m) }
-            toast(`${S.notSent.split(' · ')[0]} (${e.status})`)
-          }
-        } else {
-          flushTimer = setTimeout(flushOutbox, backoff)
-          backoff = Math.min(backoff * 2, 30000)
-          break
-        }
-      }
+const outbox = createOutbox({
+  storage: localStorage,
+  blobs: blobStore(),
+  locks: navigator.locks ?? null,
+  upload: async (item, file) => {
+    try { const meta = await uploadFile(file); return { files: [meta], payload: { files: [meta.id] } } }
+    catch (e) {
+      if (e.status === 401) { showLock(); throw Object.assign(e, { stop: true }) } // locked: kept for after the unlock
+      throw Object.assign(e, { permanent: e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429 })
     }
-  } finally { flushing = false }
+  },
+  deliver,
+  lost: () => toast(S.voiceLost, 10000),
+  changed: item => { if (item && state.booted) showPending(item); else if (state.booted) paintPending(); renderSide() },
+})
+/** Posts one waiting message and says what became of it (see outbox.js). */
+async function deliver(p) {
+  const { kind, to } = p.payload
+  try {
+    const res = await api('api/messages', { method: 'POST', body: JSON.stringify(p.payload) })
+    removePending(p.client_id)
+    if (res?.id) upsert(res)
+    if (res?.thread && !state.threads.some(t => t.id === res.thread)) loadThreads() // a new conversation is a new topic
+    return 'sent'
+  } catch (e) {
+    if (e.status === 401) return 'stop' // locked: kept for after the unlock
+    if (e.status === 409 && kind === 'answer') { state.qstate.delete(to); needs.redraw(to); if (state.msgs.has(to)) replaceNode(state.msgs.get(to)); if (e.body?.code === 'card_changed') toast(S.cardChanged, 8000); catchUp(); return 'drop' }
+    if (!(e.status >= 400 && e.status < 500) || e.status === 408 || e.status === 429) return 'wait'
+    if (shownPending(kind)) return 'failed'
+    if (to) { state.qstate.delete(to); needs.redraw(to); const m = state.msgs.get(to); if (m) replaceNode(m) }
+    toast(`${S.notSent.split(' · ')[0]} (${e.status})`)
+    return 'drop'
+  }
 }
+function showPending(item) {
+  if (!pendingForView().some(p => p.client_id === item.client_id)) return
+  if (!state.historyLoaded) return blankList() // still loading: the message shows at once anyway
+  $('empty').hidden = true
+  messagesEl.append(buildPending(item)); scrollToBottom()
+}
+/** After a change to the queue (sent, failed, or another window's): the ones on screen follow it. */
+function paintPending() {
+  if (!state.historyLoaded) return
+  const want = new Map(pendingForView().map(p => [p.client_id, p]))
+  for (const n of messagesEl.querySelectorAll('.msg[data-client]')) if (!want.has(n.dataset.client)) n.remove()
+  for (const [id, p] of want) {
+    const old = pendingNode(id)
+    if (!old) messagesEl.append(buildPending(p))
+    else if (old.classList.contains('failed') !== !!p.failed || !p.audio !== !old.querySelector('.player.ph')) old.replaceWith(buildPending(p))
+  }
+}
+const enqueue = (payload, extra = {}, audio = null) => outbox.add(payload, extra, audio)
+function retryOutbox(id) { outbox.retry(id); paintPending(); renderSide() }
+function discardOutbox(id) { outbox.remove(id); paintPending(); renderSide() }
+const flushOutbox = () => outbox.resume()
+addEventListener('storage', e => { if (e.key?.startsWith('outbox:')) { outbox.sync(); paintPending(); renderSide() } })
 
 // ---------- composer ----------
 const draftKey = () => `draft:${state.thread ?? '*'}`
-function saveDraft() { store.set(draftKey(), input.value) }
-function restoreDraft() { input.value = store.get(draftKey(), ''); autoGrow(); refreshSend() }
+state.refs = [] // the topics named in the text with "#": {id, title}, kept with the draft
+function saveDraft() {
+  store.set(draftKey(), input.value)
+  state.refs = refsIn(input.value, state.refs)
+  if (state.refs.length) store.set(`refs:${draftKey()}`, state.refs); else localStorage.removeItem(`refs:${draftKey()}`)
+}
+function restoreDraft() { input.value = store.get(draftKey(), ''); state.refs = store.get(`refs:${draftKey()}`, []); autoGrow(); refreshSend() }
+// Everything started for a topic stays with it: its text (saved on the device), and its files, the
+// message it answers and a dictation under review (kept while the app is open).
+const parked = new Map()
+function parkDraft() {
+  saveDraft()
+  const d = { atts: state.atts, reply: state.replyTo, dict: state.dict }
+  if (d.atts.length || d.reply || d.dict) parked.set(draftKey(), d); else parked.delete(draftKey())
+}
+function takeDraft() {
+  const d = parked.get(draftKey())
+  parked.delete(draftKey())
+  restoreDraft()
+  state.atts = d?.atts ?? []; renderAtts()
+  state.dict = d?.dict ?? null
+  input.readOnly = !!state.dict && state.dict.raw == null
+  if (state.dict) showDict(state.dict.status, state.dict.raw == null); else $('dict-strip').hidden = true
+  for (const b of $('dict-toggle').children) b.setAttribute('aria-pressed', String(b.dataset.mode === (state.dict?.mode ?? 'refined')))
+  if (d?.reply) showReply(d.reply); else clearReply()
+  input.placeholder = S.placeholder
+  renderAddress()
+}
 function autoGrow() { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight + 2, innerHeight * 0.4) + 'px' }
 const uploading = () => state.atts.some(a => a.status === 'uploading')
 function refreshSend() {
@@ -1985,7 +2412,7 @@ input.addEventListener('blur', () => closeSuggest())
 document.addEventListener('compositionstart', () => { state.composing = true; closeSuggest() }, true)
 document.addEventListener('compositionend', () => { state.composing = false; setTimeout(updateSuggest) }, true)
 
-// ---------- autocomplete: "/" commands at the start, "@" peers anywhere ----------
+// ---------- autocomplete: "/" commands at the start, "@" peers anywhere, "#" topics (refs.js) ----------
 const suggest = { open: false, items: [], i: 0, kind: null, q: null, start: 0, end: 0 }
 function triggerAt() {
   if (input.selectionStart !== input.selectionEnd) return null
@@ -1995,13 +2422,16 @@ function triggerAt() {
   if (m) return { kind: 'cmd', q: m[1].toLowerCase(), start: 0, end: c + (/^[\w-]*/.exec(input.value.slice(c))[0].length) }
   m = /(^|\s)@([\p{L}\p{M}\p{N}_.-]*)$/u.exec(before)
   if (m) return { kind: 'peer', q: m[2].toLowerCase(), start: c - m[2].length - 1, end: c + (/^[\p{L}\p{M}\p{N}_.-]*/u.exec(input.value.slice(c))[0].length) }
-  return null
+  const t = hashAt(before, state.refs)
+  return t && { kind: t.first ? 'goto' : 'topic', q: t.q, start: t.start, end: c }
 }
+const forTopic = kind => kind === 'goto' || kind === 'topic'
 function updateSuggest() {
   const t = !state.composing && document.activeElement === input ? triggerAt() : null
   if (!t) return closeSuggest()
   const rank = name => (name.toLowerCase().startsWith(t.q) ? 0 : 1)
-  const items = t.kind === 'cmd'
+  const items = forTopic(t.kind) ? findTopics(t.q, allTopicPlaces().filter(x => t.q.trim() || x.id !== state.thread))
+    : t.kind === 'cmd'
     ? state.commands.filter(c => c.name.toLowerCase().includes(t.q)).sort((a, b) => rank(a.name) - rank(b.name))
     : state.peers.filter(p => p.name.toLowerCase().includes(t.q)).sort((a, b) => rank(a.name) - rank(b.name))
   if (!items.length) return closeSuggest()
@@ -2011,9 +2441,15 @@ function updateSuggest() {
 }
 function renderSuggest() {
   const ul = $('suggest')
+  const topics = forTopic(suggest.kind)
   ul.hidden = false
+  ul.classList.toggle('topics', topics)
   ul.replaceChildren(...suggest.items.map((it, i) => {
-    const li = suggest.kind === 'cmd'
+    const li = topics
+      ? h('li', { role: 'option', 'aria-selected': i === suggest.i ? 'true' : 'false' }, placeIcon(it),
+          h('span', { class: 'sg-topic' }, h('span', { class: 'sg-title' }, it.name),
+            h('span', { class: 'sg-desc' }, [it.project, it.archived ? S.archivedTag : it.closed ? S.closedTag : it.at ? agoText(Date.now() - it.at) : null].filter(Boolean).join(' · '))))
+      : suggest.kind === 'cmd'
       ? h('li', { role: 'option', 'aria-selected': i === suggest.i ? 'true' : 'false' },
           h('span', { class: 'sg-name' }, `/${it.name}`, it.args ? h('span', { class: 'sg-args' }, ` ${it.args}`) : null),
           it.description ? h('span', { class: 'sg-desc' }, it.description) : null)
@@ -2023,6 +2459,11 @@ function renderSuggest() {
     tapToPick(li, () => pickSuggest(i))
     return li
   }))
+  if (topics) { // what a pick does; a tap on it does nothing, and keeps the keyboard
+    const hint = h('li', { class: 'sg-hint', role: 'presentation' }, suggest.kind === 'goto' ? S.hashGoes : S.hashNames)
+    tapToPick(hint, () => {})
+    ul.append(hint)
+  }
   ul.children[suggest.i]?.scrollIntoView({ block: 'nearest' })
 }
 // Pick on a tap, not on touch-down: a finger that lands on a row to scroll the
@@ -2043,14 +2484,37 @@ function closeSuggest() { suggest.open = false; suggest.kind = null; suggest.q =
 function pickSuggest(i) {
   const it = suggest.items[i]
   if (!it) return
-  const insert = suggest.kind === 'cmd' ? `/${it.name} ` : `@${it.name} `
+  if (suggest.kind === 'goto') return goToTyped(it.id)
+  const topic = suggest.kind === 'topic'
+  const name = topic ? nameFor(it.id, it.name, state.refs) : it.name
+  const insert = suggest.kind === 'cmd' ? `/${name} ` : `${topic ? '#' : '@'}${name} `
   const v = input.value
   const rest = v.slice(suggest.end).replace(/^ /, '')
   input.value = v.slice(0, suggest.start) + insert + rest
   const caret = suggest.start + insert.length
   input.setSelectionRange(caret, caret)
+  if (topic) { // in the text's order, which tells two topics with one title apart
+    const n = refsIn(v.slice(0, suggest.start), state.refs).length
+    state.refs = state.refs.toSpliced(n, 0, { id: it.id, title: name })
+  }
   closeSuggest(); autoGrow(); refreshSend(); saveDraft()
   input.focus()
+}
+/** "#…" typed first: to that topic, ready to type. What was written after it, and the files, come along. */
+function goToTyped(id) {
+  const rest = input.value.slice(suggest.end).trimStart(), refs = refsIn(rest, state.refs)
+  const atts = state.dict ? [] : state.atts // a dictation stays with its recording
+  closeSuggest()
+  input.value = ''
+  if (id !== state.thread) {
+    if (atts.length) state.atts = []
+    void openTarget(id, null) // the box is the topic's own by the time this returns
+    if (atts.length) { state.atts = [...state.atts, ...atts]; renderAtts() }
+  }
+  if (rest) { input.value = input.value.trim() ? `${input.value.trimEnd()}\n${rest}` : rest; state.refs = [...state.refs, ...refs] }
+  saveDraft(); autoGrow(); refreshSend()
+  input.focus()
+  input.setSelectionRange(input.value.length, input.value.length)
 }
 const stateClass = st => ({ blocked: 'red', error: 'red', stalled: 'red', waiting: 'amber', busy: 'green', working: 'green', running: 'green', thinking: 'green' }[String(st ?? '').toLowerCase()] ?? 'quiet')
 
@@ -2059,6 +2523,7 @@ state.commands = []
 state.peers = []
 state.peersUpdated = null
 async function loadLists() {
+  await loadNeeds()
   try { state.commands = (await api('api/commands')).commands } catch {}
   try { setPeers(await api('api/peers')) } catch {}
   try { setTasks(await api('api/tasks')) } catch {}
@@ -2163,7 +2628,8 @@ function renderTasks() {
       t.state === 'running' ? h('span', { class: 'spinner small', 'aria-hidden': 'true' }) : h('span', { class: `state-dot ${stateClass(t.state)}`, 'aria-hidden': 'true' }),
       h('span', { class: 'peer-main' },
         h('span', { class: 'peer-name' }, t.title, h('span', { class: 'peer-state' }, S.taskState(t.state))),
-        t.detail ? h('span', { class: 'peer-detail' }, t.detail) : null),
+        t.detail ? h('span', { class: 'peer-detail' }, t.detail) : null,
+        t.thread && state.threads.some(x => x.id === t.thread) ? h('button', { type: 'button', class: 'link-btn task-topic', onclick: () => { tasksSheet.hide(); switchThread(t.thread) } }, `${threadTitle(t.thread)} ›`) : null),
       live ? h('span', { class: 'elapsed task-elapsed', 'data-since': String(since) }, S.elapsed(Math.max(0, Math.floor((Date.now() - since) / 1000)))) : null)
   }))
 }
@@ -2183,13 +2649,21 @@ function renderScheduled() {
   $('scheduled-sub').textContent = S.scheduledSub(agent)
   const ul = $('scheduled-list')
   if (!state.timers.length) return ul.replaceChildren(h('li', { class: 'peer-empty' }, S.noScheduled(agent)))
-  ul.replaceChildren(...state.timers.map(t => h('li', { class: 'timer-row' },
-    h('span', { class: 'peer-main' },
+  ul.replaceChildren(...state.timers.map(t => h('li', { class: `timer-row${timersOpen.has(t.id) ? ' open' : ''}` },
+    h('button', { type: 'button', class: 'peer-main', 'aria-expanded': String(timersOpen.has(t.id)), onclick: () => { timersOpen.has(t.id) ? timersOpen.delete(t.id) : timersOpen.add(t.id); renderScheduled() } },
       h('span', { class: 'peer-name' }, t.text),
       h('span', { class: 'peer-meta' }, [S.dueAt(t.due), t.repeat ? S.repeatLabel(t.repeat) : null, t.thread ? threadTitle(t.thread) : null].filter(Boolean).join(' · '))),
-    h('span', { class: 'timer-actions' },
+    timersOpen.has(t.id) ? h('span', { class: 'timer-actions' },
+      t.thread ? h('button', { type: 'button', class: 'pill-btn small', onclick: () => openTarget(t.thread, null) }, S.openTopic) : null,
+      t.repeat ? h('button', { type: 'button', class: 'pill-btn small', onclick: e => skipTimer(t, e.currentTarget) }, S.skipOnce) : null,
       h('button', { type: 'button', class: 'pill-btn small', onclick: () => moveTimer(t) }, S.moveTimer),
-      cancelTimerButton(t)))))
+      cancelTimerButton(t)) : null)))
+}
+const timersOpen = new Set() // rows opened with a tap: the whole text, and what can be done
+async function skipTimer(t, btn) {
+  btn.disabled = true
+  try { const r = await timerApi(t, '/skip'); toast(S.timerSkipped(S.dueAt(r.due)), 5000) }
+  catch { btn.disabled = false; toast(S.timerFailed) }
 }
 const timerApi = (t, path, body = {}) => api(`api/timers/${t.id}${path}`, { method: 'POST', headers: { 'x-hub-action': '1' }, body: JSON.stringify(body) })
 // Cancel asks once more on the button itself: a timer can't be brought back from here.
@@ -2212,7 +2686,9 @@ function cancelTimerButton(t) {
 const localInput = ms => { const d = new Date(ms - new Date(ms).getTimezoneOffset() * 60000); return d.toISOString().slice(0, 16) }
 function moveTimer(t) {
   const at = h('input', { type: 'datetime-local', class: 'link-input', value: localInput(t.due), min: localInput(Date.now()) })
-  const note = h('p', { class: 'link-note' }, S.moveHow(agentName()))
+  const note = h('p', { class: 'link-note' }, t.repeat ? S.moveAllHow(S.repeatLabel(t.repeat), agentName()) : S.moveHow(agentName()))
+  const hour = (n, days = 0) => { const d = new Date(); d.setDate(d.getDate() + days); d.setHours(n, 0, 0, 0); return d.getTime() }
+  const quick = [[S.inAnHour, Date.now() + 3_600_000], [S.tonight, hour(20)], [S.tomorrowMorning, hour(9, 1)]].filter(([, ms]) => ms > Date.now())
   const dlg = h('dialog', { class: 'link-dialog' })
   const done = () => { dlg.close(); dlg.remove() }
   dlg.append(h('form', { method: 'dialog', onsubmit: async e => {
@@ -2223,7 +2699,7 @@ function moveTimer(t) {
       try { await timerApi(t, '', { at: ms }); done(); toast(S.timerMoved(agentName())) }
       catch { note.textContent = S.timerFailed; note.classList.add('error') }
     } },
-    h('h3', {}, S.moveTitle(t.text)), at, note,
+    h('h3', {}, S.moveTitle(t.text)), h('div', { class: 'day-chips' }, ...quick.map(([label, ms]) => h('button', { type: 'button', class: 'pill-btn small', onclick: () => { at.value = localInput(ms) } }, label))), at, note,
     h('div', { class: 'link-actions' },
       h('span', { class: 'grow' }),
       h('button', { type: 'button', class: 'pill-btn small', onclick: done }, S.cancel),
@@ -2240,8 +2716,8 @@ function send() {
   if (!text.trim() && !done.length) return
   const d = state.dict
   const dict = d?.file && done.some(a => a.meta.id === d.file) ? { file: d.file, refined: d.mode === 'refined' } : undefined
-  const peer = sessionPeer(projectOfThread(state.thread))
-  const payload = { kind: 'text', text: peer ? addressed(text, peer) : text, thread: state.thread ?? undefined, reply_to: state.replyTo?.id, files: done.length ? done.map(a => a.meta.id) : undefined, dictation: dict }
+  const peer = sessionPeer(projectOfThread(sendsTo()))
+  const payload = { kind: 'text', text: peer ? addressed(text, peer) : text, thread: sendsTo() ?? undefined, reply_to: state.replyTo?.id, files: done.length ? done.map(a => a.meta.id) : undefined, dictation: dict, refs: state.refs.length ? state.refs : undefined }
   const reply_preview = state.replyTo ? { id: state.replyTo.id, sender: state.replyTo.sender, text: state.replyTo.text } : null
   if (!state.atLatest) void loadLatest() // a sent message belongs at the bottom of the conversation
   enqueue(payload, { files: done.map(a => a.meta), reply_preview })
@@ -2249,6 +2725,7 @@ function send() {
   saveDraft(); autoGrow()
   state.atts = []; renderAtts()
   clearDict()
+  state.to = null // chosen for this message only: the next one starts from no topic again
   clearReply()
   input.placeholder = S.placeholder
   renderAddress()
@@ -2256,11 +2733,39 @@ function send() {
 }
 
 function setReply(m) {
-  state.replyTo = { id: m.id, sender: m.sender, text: plain(m).replace(/\s+/g, ' ').slice(0, 140) || S.attachment }
-  $('reply-strip').hidden = false
-  $('reply-text').textContent = state.replyTo.text
+  state.replyTo = { id: m.id, sender: m.sender, thread: m.thread ?? null, text: plain(m).replace(/\s+/g, ' ').slice(0, 140) || S.attachment }
+  showReply(state.replyTo)
 }
-function clearReply() { state.replyTo = null; $('reply-strip').hidden = true }
+function showReply(r) { state.replyTo = r; $('reply-strip').hidden = false; $('reply-text').textContent = r.text; renderTo() }
+function clearReply() { state.replyTo = null; $('reply-strip').hidden = true; renderTo() }
+
+// In All a message goes to no topic unless one is picked, and the topic row above the list only says
+// what's being read. So the composer names where it goes: the replied message's topic, the picked
+// one, or none. In a topic it goes there, as the bar says.
+const sendsTo = () => state.thread ?? (state.replyTo ? state.replyTo.thread : state.to) ?? null
+function renderTo() {
+  const el = $('to-chip'), to = sendsTo()
+  el.hidden = state.thread != null
+  if (el.hidden) return
+  el.disabled = !!state.replyTo // a reply always goes where its message is
+  el.classList.toggle('picked', to != null)
+  el.replaceChildren(h('span', { class: 'to-word' }, S.to), h('span', { class: 'to-name' }, to != null ? threadTitle(to) : S.toNoTopic(agentName())), el.disabled ? '' : h('span', { html: ICON_CHEVRON_DOWN }))
+}
+$('to-chip').onclick = () => pickTopicFor(sendsTo(), topThread(), id => { state.to = id; renderTo(); renderAddress(); if (fine) input.focus() })
+/** The topics to choose from, the one being read first, then the latest. `now`: the current one. */
+function pickTopicFor(now, reading, chosen) {
+  const choose = id => { actionSheet.hide(); chosen(id) }
+  const recent = [...openTopics()].filter(t => t.id !== reading).sort((a, b) => b.updated - a.updated).slice(0, 8)
+  const row = (id, note) => {
+    const cur = now === id
+    return h('button', { type: 'button', class: `to-row${cur ? ' current' : ''}`, 'aria-current': cur ? 'true' : null, onclick: () => choose(id) },
+      h('span', { class: 'to-title' }, id == null ? S.toNoTopic(agentName()) : threadTitle(id)), note ? h('small', {}, note) : null)
+  }
+  $('sheet-emojis').replaceChildren()
+  $('sheet-emojis').hidden = true
+  $('sheet-actions').replaceChildren(row(null), ...(reading ? [row(reading, S.toReading)] : []), ...recent.map(t => row(t.id)))
+  actionSheet.show()
+}
 $('reply-cancel').onclick = () => { clearReply(); input.placeholder = S.placeholder; renderAddress() }
 
 // Attachments upload as soon as they're picked (XHR for progress).
@@ -2316,19 +2821,25 @@ document.addEventListener('drop', e => {
   input.focus()
 })
 function startUpload(a) {
-  if (!state.atts.includes(a)) state.atts.push(a)
+  if (!state.atts.includes(a) && ![...parked.values()].some(d => d.atts.includes(a))) state.atts.push(a)
   a.status = 'uploading'; a.progress = 0
   const fd = new FormData()
   fd.append('file', a.file, a.file.name)
   const xhr = new XMLHttpRequest()
   a.xhr = xhr
   xhr.open('POST', 'api/upload')
-  xhr.upload.onprogress = ev => { if (ev.lengthComputable) { a.progress = ev.loaded / ev.total; const bar = document.querySelector(`[data-att="${a.key}"] .bar i`); if (bar) bar.style.width = `${a.progress * 100}%` } }
+  let quiet
+  const failed = net => { a.status = 'error'; a.net = net; renderAtts(); refreshSend(); toast(S.uploadFailed, 5000) }
+  const still = ms => { clearTimeout(quiet); quiet = setTimeout(() => { xhr.abort(); failed(true) }, ms) } // as in uploadFile
+  xhr.upload.onload = () => still(60_000)
+  xhr.onloadend = () => clearTimeout(quiet)
+  still(30_000)
+  xhr.upload.onprogress = ev => { still(30_000); if (ev.lengthComputable) { a.progress = ev.loaded / ev.total; const bar = document.querySelector(`[data-att="${a.key}"] .bar i`); if (bar) bar.style.width = `${a.progress * 100}%` } }
   xhr.onload = () => {
-    if (xhr.status === 201) { a.meta = JSON.parse(xhr.responseText)[0]; a.status = 'done' } else { a.status = 'error'; toast(S.uploadFailed) }
+    if (xhr.status === 201) { a.meta = JSON.parse(xhr.responseText)[0]; a.status = 'done' } else return failed(false)
     renderAtts(); refreshSend()
   }
-  xhr.onerror = () => { a.status = 'error'; renderAtts(); refreshSend(); toast(S.uploadFailed) }
+  xhr.onerror = () => failed(true)
   xhr.send(fd)
   renderAtts(); refreshSend()
 }
@@ -2388,6 +2899,7 @@ async function startRecording(target = 'compose') {
     return toast(e?.name === 'NotAllowedError' || e?.name === 'SecurityError' ? S.micDenied : S.micFailed, 5000)
   }
   rec.stream = stream; rec.chunks = []; rec.cancelled = false; rec.levels = []; rec.target = target
+  rec.to = { key: draftKey(), thread: sendsTo(), reply: state.replyTo } // where it goes, also when another topic is opened while recording
   rec.mime = pickMime()
   try { rec.mr = new MediaRecorder(stream, rec.mime ? { mimeType: rec.mime } : undefined) }
   catch { rec.mr = new MediaRecorder(stream) }
@@ -2451,8 +2963,8 @@ function finishRecording() {
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')
   const file = new File(rec.chunks, `voice-${stamp}.${ext}`, { type })
   if (rec.target === 'pane') dictatePane(file)
-  else if (rec.refine) dictate(file)
-  else sendVoice(file, rec.duration)
+  else if (rec.refine) dictate(file, rec.to.key)
+  else sendVoice(file, rec.duration, rec.to)
 }
 function uploadFile(file) {
   return new Promise((resolve, reject) => {
@@ -2460,37 +2972,24 @@ function uploadFile(file) {
     fd.append('file', file, file.name)
     const xhr = new XMLHttpRequest()
     xhr.open('POST', 'api/upload')
-    xhr.onload = () => (xhr.status === 201 ? resolve(JSON.parse(xhr.responseText)[0]) : reject(new Error(`HTTP ${xhr.status}`)))
+    xhr.onload = () => (xhr.status === 201 ? resolve(JSON.parse(xhr.responseText)[0]) : reject(Object.assign(new Error(`HTTP ${xhr.status}`), { status: xhr.status })))
     xhr.onerror = () => reject(new Error('network'))
+    // A dead connection says nothing at all: half a minute without a byte moving, or a minute for the
+    // hub's answer once all is there, and it's given up, so it can be tried again.
+    let quiet
+    const still = ms => { clearTimeout(quiet); quiet = setTimeout(() => { xhr.abort(); reject(new Error('timeout')) }, ms) }
+    xhr.upload.onprogress = () => still(30_000)
+    xhr.upload.onload = () => still(60_000)
+    xhr.onloadend = () => clearTimeout(quiet)
+    still(30_000)
     xhr.send(fd)
   })
 }
-async function sendVoice(file, duration) {
-  const reply = state.replyTo
-  const thread = state.thread ?? undefined
-  clearReply()
-  if (!state.atLatest) await loadLatest().catch(() => {})
-  // A local placeholder until the upload is done; then it becomes a normal outbox item.
-  const temp = h('div', { class: 'msg user pending wide' }, h('div', { class: 'bubble-wrap' }, h('div', { class: 'bubble voice' }, h('div', { class: 'player ph' }, `🎙 ${fmtDur(duration)}`))), h('div', { class: 'status-line' }, S.sendingVoice))
-  $('empty').hidden = true
-  messagesEl.append(temp); scrollToBottom()
-  for (let attempt = 0; ; attempt++) {
-    try {
-      const meta = await uploadFile(file)
-      temp.remove()
-      enqueue({ kind: 'voice', files: [meta.id], duration: Math.round(duration * 10) / 10, thread, reply_to: reply?.id }, {
-        files: [meta], reply_preview: reply ? { id: reply.id, sender: reply.sender, text: reply.text } : null,
-      })
-      return
-    } catch {
-      if (attempt >= 2) {
-        temp.classList.replace('pending', 'failed')
-        temp.querySelector('.status-line').replaceChildren(h('button', { type: 'button', onclick: () => { temp.remove(); sendVoice(file, duration) } }, S.notSent))
-        return
-      }
-      await new Promise(r => setTimeout(r, 2000 * (attempt + 1)))
-    }
-  }
+// The recording joins the outbox: kept on the device until the hub has it, whatever is opened meanwhile.
+async function sendVoice(file, duration, to) {
+  const reply = to.reply
+  if (to.key === draftKey()) { state.to = null; clearReply(); if (!state.atLatest) await loadLatest().catch(() => {}) }
+  enqueue({ kind: 'voice', duration: Math.round(duration * 10) / 10, thread: to.thread ?? undefined, reply_to: reply?.id }, { reply_preview: reply ?? null }, file)
 }
 $('mic').addEventListener('click', () => startRecording())
 $('rec-send').addEventListener('click', () => stopRecording(false))
@@ -2501,6 +3000,7 @@ $('rec-refine').addEventListener('click', () => stopRecording(false, true))
 // state.dict = { file, raw, refined, mode, edits: { raw, refined } } while a draft is under review.
 const dictation = { on: false, refine: false }
 function showDict(status, busy = false) {
+  if (state.dict) state.dict.status = status
   $('dict-strip').hidden = false
   $('dict-status').textContent = status
   $('dict-status').classList.toggle('busy', busy)
@@ -2522,31 +3022,39 @@ function setDictMode(mode) {
   saveDraft(); autoGrow(); refreshSend()
 }
 for (const b of $('dict-toggle').children) b.addEventListener('click', () => setDictMode(b.dataset.mode))
-async function dictate(file) {
+async function dictate(file, key) {
   const a = { key: crypto.randomUUID(), file, status: 'uploading', progress: 0 }
-  state.atts.push(a); renderAtts()
-  state.dict = { file: null, raw: null, refined: null, mode: 'refined', edits: {} }
-  const d = state.dict
-  showDict(S.dictTranscribing, true)
-  input.readOnly = true
+  const d = { file: null, raw: null, refined: null, mode: 'refined', edits: {}, status: S.dictTranscribing }
+  // It belongs to the topic it was spoken in, which may not be the one open now, or when it's done.
+  const here = () => key === draftKey()
+  if (here()) { state.atts.push(a); state.dict = d; renderAtts(); showDict(d.status, true); input.readOnly = true }
+  else { const p = parked.get(key) ?? { atts: [], reply: null }; parked.set(key, { ...p, atts: [...p.atts, a], dict: d }) }
+  const mine = () => (here() ? state.dict : parked.get(key)?.dict) === d
   refreshSend()
   try {
     a.meta = await uploadFile(file); a.status = 'done'; renderAtts()
     d.file = a.meta.id
-    const r = await api('api/dictate', { method: 'POST', body: JSON.stringify({ file: d.file }) })
-    if (state.dict !== d) return // sent or cleared meanwhile
+    const r = await api('api/dictate', { method: 'POST', timeout: 300_000, body: JSON.stringify({ file: d.file }) })
+    if (!mine()) return // sent or cleared meanwhile
     d.raw = r.raw; d.refined = r.refined
     d.mode = r.refined ? 'refined' : 'raw'
+    d.status = r.refined ? S.dictRefined : r.refine_status === 'off' ? S.dictRaw : S.dictRefineFailed
+    if (!here()) { // another topic is open: the words wait in this one's draft
+      const was = store.get(`draft:${key}`, '')
+      store.set(`draft:${key}`, (was.trim() ? was.replace(/\s*$/, '\n\n') : '') + (d[d.mode] ?? ''))
+      return
+    }
     const prefix = input.value.trim() ? input.value.replace(/\s*$/, '\n\n') : ''
     input.value = prefix + (d[d.mode] ?? '')
     input.readOnly = false
-    showDict(r.refined ? S.dictRefined : r.refine_status === 'off' ? S.dictRaw : S.dictRefineFailed)
+    showDict(d.status)
     for (const b of $('dict-toggle').children) b.setAttribute('aria-pressed', String(b.dataset.mode === d.mode))
     saveDraft(); autoGrow(); refreshSend()
     input.focus()
   } catch {
-    if (state.dict !== d) return
+    if (!mine()) return
     if (a.status === 'uploading') { a.status = 'error'; renderAtts() }
+    if (!here()) { parked.get(key).dict = null; return toast(S.dictFailed, 5000) }
     input.readOnly = false
     state.dict = null
     $('dict-strip').hidden = true
@@ -2622,9 +3130,21 @@ function openSheet(m) {
   if (text) actions.push(h('button', { type: 'button', onclick: async () => { close(); try { await navigator.clipboard.writeText(text); toast(S.copied) } catch {} } }, S.copy))
   const files = (m.files ?? []).filter(f => m.kind !== 'voice' || !f.mime.startsWith('audio/'))
   if (files.length) actions.push(h('button', { type: 'button', onclick: () => { close(); saveFiles(files) } }, S.save))
+  if (!m.pending) actions.push(h('button', { type: 'button', onclick: () => pickTopicFor(m.thread ?? null, null, id => moveMessage(m, id)) }, S.moveTo))
   if (openCard(m)) actions.push(h('button', { type: 'button', class: 'danger', onclick: () => { close(); dismissCard(m) } }, S.dismiss))
   $('sheet-actions').replaceChildren(...actions)
   actionSheet.show()
+}
+
+// Files a message under another topic, or none. The view stays where it is.
+async function moveMessage(m, thread, back = false) {
+  const was = m.thread ?? null
+  if (thread === was) return
+  try {
+    const { messages: [now = m] = [] } = await api('api/messages/move', { method: 'POST', body: JSON.stringify({ ids: [m.id], thread }) }) // as it is by now: answered or edited since the menu opened
+    if (back) { if (inView({ ...m, thread })) upsert({ ...(state.msgs.get(m.id) ?? now), thread }); toast(S.movedBack) } // it left the view: put where it was
+    else toast(S.moved(thread == null ? S.toNoTopic(agentName()) : threadTitle(thread)), 6000, { label: S.undo, run: () => { $('toast').hidden = true; void moveMessage({ ...m, thread }, was, true) } })
+  } catch { toast(S.moveFailed) }
 }
 
 // ---------- search ----------
@@ -2639,6 +3159,8 @@ const sInput = $('search-input')
 sInput.placeholder = S.searchPlaceholder
 $('search-cancel').textContent = S.cancel
 function openSearch() {
+  leaveResults()
+  needs.hide()
   search.open = true
   search.scope = null
   $('search').hidden = false
@@ -2691,7 +3213,7 @@ async function runSearch(more = false) {
   search.q = q
   const seq = ++search.seq
   if (!q && !search.type) { search.results = []; search.more = false; return renderSearch() }
-  if (!more) $('search-status').textContent = S.searching
+  if (!more) { renderPlaces(); $('search-status').textContent = S.searching } // places are known here: at once
   try {
     const before = more ? search.results.at(-1)?.id : undefined
     const page = await api(`api/search?${qs({ q, type: search.type, thread: search.scope, before, limit: SEARCH_PAGE })}`)
@@ -2710,13 +3232,49 @@ function highlight(text, q) {
   return parts.map((p, i) => (i % 2 ? h('mark', {}, p) : p))
 }
 const resultDate = ts => (new Date(ts).getFullYear() === new Date().getFullYear() ? dayFmt : new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric' })).format(ts)
+// ---------- places: the first group in search ----------
+const allTopicPlaces = () => state.threads.map(t => { const p = topicProjectOf(t.id); return { type: 'topic', id: t.id, name: t.title, project: p?.name, key: p?.key, closed: !!t.closed, archived: isArchived(t), at: t.last ?? t.updated } })
+const placeIcon = p => p.key ? projectIcon(projectIconFor(p.key, p.type === 'project' ? p.name : p.project ?? p.name), 'place-icon') : h('img', { class: 'place-icon self-mark', src: 'icons/mark.svg', alt: '' })
+function allPlaces() {
+  return [
+    ...projectList().map(p => ({ type: 'project', name: p.name, key: p.key, at: p.latest, topics: p.topics.length, sessions: p.sessions.length })),
+    ...allTopicPlaces(),
+    ...(panes.on ? panes.list.map(p => ({ type: 'session', id: p.id, name: p.title, project: p.project ? S.projectName(p.project) : null, key: p.project && projectKey(p.project), state: p.status, at: p.changed })) : []),
+  ]
+}
+function goPlace(p) {
+  closeSearch()
+  if (p.type === 'project') openHome({ kind: 'project', key: p.key })
+  else if (p.type === 'session') openPanes(p.id)
+  else openTarget(p.id, null)
+}
+function placeRow(p) {
+  const about = p.type === 'project' ? S.placeProject(p.topics, p.sessions) : [p.project, p.type === 'session' ? S.sessionLine(p.state) : p.archived ? S.archivedTag : p.at ? agoText(Date.now() - p.at) : null].filter(Boolean).join(' · ')
+  return h('li', {}, h('button', { type: 'button', class: 'result place', onclick: () => goPlace(p) },
+    placeIcon(p),
+    h('span', { class: 'place-main' }, h('span', { class: 'place-name' }, highlight(p.name, search.q)), h('span', { class: 'place-about' }, highlight(about, search.q)))))
+}
+function renderPlaces() {
+  renderDays()
+  const q = sInput.value.trim(), ul = $('search-places')
+  // Only for a plain search: a kind (Photos) or one topic is about messages.
+  const plainSearch = !search.type && search.scope == null
+  const list = !plainSearch ? [] : q ? findPlaces(q, allPlaces())
+    : allPlaces().filter(p => p.type === 'topic' && !p.archived && p.id !== state.thread).sort((a, b) => (b.at ?? 0) - (a.at ?? 0)).slice(0, 6)
+  $('search-places-title').textContent = q ? S.goTo : S.recentTopics
+  $('search-places-title').hidden = ul.hidden = !list.length
+  $('search-messages-title').hidden = !list.length || !search.q || !search.results.length
+  $('search-messages-title').textContent = S.messagesFound
+  ul.replaceChildren(...list.map(placeRow))
+}
 function renderSearch() {
+  renderPlaces()
   const ul = $('search-results')
   const status = $('search-status')
   $('search-more').hidden = !search.more
   $('search-more').textContent = S.moreResults
   if (!search.q && !search.type) { status.textContent = S.searchHint; return ul.replaceChildren() }
-  status.textContent = search.results.length ? '' : search.q ? S.noResults(search.q) : S.noneOfType(S.searchTypes[search.type])
+  status.textContent = search.results.length ? '' : search.q && !$('search-places').hidden ? S.noMessages : search.q ? S.noResults(search.q) : S.noneOfType(S.searchTypes[search.type])
   if (search.type === 'photo' || search.type === 'video') return ul.replaceChildren(searchGrid(search.type))
   ul.replaceChildren(...search.results.map(m => {
     const who = m.sender === 'user' ? S.you : m.sender === 'clock' ? S.timerWho : senderOf(m)?.name ?? document.title
@@ -2737,21 +3295,103 @@ function searchGrid(type) {
   return h('li', {}, h('div', { class: 'search-grid' }, tiles.map(({ m, f }, i) => {
     const label = `${f.name} · ${resultDate(m.ts)} ${timeFmt.format(m.ts)}`
     return type === 'photo'
-      ? h('button', { type: 'button', 'aria-label': label, onclick: () => openViewer(ids, i) }, h('img', { src: fileUrl(f.id), alt: '', loading: 'lazy', decoding: 'async' }))
+      ? h('button', { type: 'button', 'aria-label': label, onclick: () => openViewer(ids, i) }, h('img', { src: thumbUrl(f.id), alt: '', loading: 'lazy', decoding: 'async' }))
       : h('button', { type: 'button', 'aria-label': label, onclick: () => openResult(m) },
         h('video', { src: `${fileUrl(f.id)}#t=0.1`, preload: 'metadata', muted: true, playsinline: true }), h('span', { class: 'play' }, '▶'))
   })))
 }
+/** After a result is opened: a row to get back to the list, or to the next one. */
+function renderResultsBar() {
+  const b = $('results-bar'), i = search.at, n = search.results.length
+  b.hidden = i == null
+  if (i == null) return
+  b.replaceChildren(
+    h('button', { type: 'button', class: 'text-btn', onclick: backToResults }, S.backToResults),
+    h('span', { class: 'results-n' }, S.resultOf(i + 1, n, search.more)),
+    h('button', { type: 'button', class: 'icon-btn', 'aria-label': S.newerResult, disabled: i === 0, onclick: () => openResult(search.results[i - 1]) }, '↑'),
+    h('button', { type: 'button', class: 'icon-btn', 'aria-label': S.olderResult, disabled: i >= n - 1, onclick: () => openResult(search.results[i + 1]) }, '↓'),
+    h('button', { type: 'button', class: 'icon-btn', 'aria-label': S.close, onclick: leaveResults }, '✕'))
+}
+function leaveResults() { if (search.at != null) { search.at = null; renderResultsBar() } }
+function backToResults() {
+  const i = search.at, top = search.top ?? 0
+  uncover(); needs.hide(); leaveResults()
+  search.open = true
+  $('search').hidden = false
+  $('search-body').scrollTop = top
+  $('search-results').querySelectorAll('button')[i]?.focus({ preventScroll: true })
+}
+// Days to jump to, before anything is typed.
+function renderDays() {
+  const el = $('search-days')
+  el.hidden = !!sInput.value.trim() || !!search.type || search.scope != null
+  if (el.hidden) return
+  const go = day => { closeSearch(); jumpToDate(day) }
+  const pick = h('input', { type: 'date', class: 'day-pick', max: isoDay(new Date()), 'aria-label': S.pickDate })
+  pick.addEventListener('click', () => { try { pick.showPicker?.() } catch {} })
+  pick.addEventListener('change', () => { if (pick.value) go(pick.value) })
+  el.replaceChildren(h('h3', { class: 'search-group' }, S.goToDay), h('div', { class: 'day-chips' },
+    ...[0, 1, 2, 3, 4, 5, 6].map(n => { const d = new Date(); d.setDate(d.getDate() - n); return h('button', { type: 'button', class: 'pill-btn small', onclick: () => go(isoDay(d)) }, n === 0 ? S.today : n === 1 ? S.yesterday : weekdayFmt.format(d)) }),
+    h('span', { class: 'pill-btn small day-other' }, S.otherDay, pick)))
+}
+const weekdayFmt = new Intl.DateTimeFormat(undefined, { weekday: 'short' })
 async function openResult(m) {
+  const at = search.results.indexOf(m), top = search.open ? $('search-body').scrollTop : search.top
   closeSearch()
   const thread = search.scope ?? m.thread ?? null
   if (thread !== state.thread || state.blank) { await switchThread(thread, { load: false }); state.nodes.clear() } // the old view's nodes don't count
+  search.at = at < 0 ? null : at; search.top = top
+  renderResultsBar()
   await jumpTo(m.id, { smooth: false })
 }
 $('search-btn').onclick = openSearch
 $('search-cancel').onclick = closeSearch
 $('search-more').onclick = () => runSearch(true)
-$('search-form').addEventListener('submit', e => { e.preventDefault(); clearTimeout(search.timer); runSearch(); sInput.blur() })
+$('search-form').addEventListener('submit', e => {
+  e.preventDefault(); clearTimeout(search.timer)
+  // At a keyboard, Enter goes to the first place; on the phone it puts the keyboard away.
+  renderPlaces() // for what's typed now: the list follows the typing a moment later
+  const first = fine && sInput.value.trim() && $('search-places').querySelector('.result')
+  if (first) return first.click()
+  runSearch(); sInput.blur()
+})
+// ↑ and ↓ go through the places and the messages, from the box and back to it.
+$('search').addEventListener('keydown', e => {
+  if ((e.key !== 'ArrowDown' && e.key !== 'ArrowUp') || e.isComposing) return
+  const all = [sInput, ...$('search').querySelectorAll('.search-body .result')], i = all.indexOf(document.activeElement)
+  if (i < 0) return
+  e.preventDefault()
+  all[Math.max(0, Math.min(all.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)))].focus()
+})
+addEventListener('keydown', e => {
+  if (e.key.toLowerCase() !== 'k' || !(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey || !$('lock-screen').hidden) return
+  if (inSession(document.activeElement) && panes.open && e.ctrlKey) return // ^K is the shell's
+  e.preventDefault()
+  if (search.open) sInput.select(); else { uncover(); openSearch() }
+})
+// Needs you at a keyboard: J and K (or the arrows) go between the cards, a number picks an option.
+addEventListener('keydown', e => {
+  if (!needs.open || panes.open || openSheets.length || state.viewerOpen || e.metaKey || e.ctrlKey || e.altKey || /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName ?? '')) return
+  const cards = [...$('needs').querySelectorAll('.needs-item')], at = cards.indexOf(document.activeElement?.closest?.('.needs-item'))
+  const step = { j: 1, ArrowDown: 1, k: -1, ArrowUp: -1 }[e.key]
+  if (step) {
+    const to = cards[at < 0 ? 0 : Math.max(0, Math.min(cards.length - 1, at + step))]
+    if (!to) return
+    e.preventDefault(); to.focus({ preventScroll: true }); to.scrollIntoView({ block: 'nearest' })
+  } else if (/^[1-9]$/.test(e.key) && at >= 0) { // only on the card you're on
+    const key = cards[at].dataset.key, pick = cards[at].querySelectorAll('.options > .option')[Number(e.key) - 1]
+    if (!pick) return // an approval isn't given by a number: it takes its button
+    e.preventDefault(); pick.click()
+    if (document.activeElement === document.body) $('needs').querySelector(`.needs-item[data-key="${CSS.escape(key)}"]`)?.focus({ preventScroll: true })
+  }
+})
+// A session's question at a keyboard: its numbers pick an option. Never a permission: that takes its button.
+addEventListener('keydown', e => {
+  if (!/^[1-9]$/.test(e.key) || !panes.open || panes.dialog?.kind !== 'question' || panes.folded || panes.away || panes.dlgBusy || openSheets.length || search.open || state.viewerOpen || !$('lock-screen').hidden) return
+  if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName ?? '') || !inSession(document.activeElement)) return
+  const pick = $('pane-dialog').querySelectorAll('.pane-card .option')[panes.dialog.options.findIndex(o => o.n === Number(e.key))]
+  if (pick) { e.preventDefault(); pick.click() }
+})
 sInput.addEventListener('input', e => {
   if (e.isComposing || state.composing) return // IME: wait for the candidate to be confirmed
   clearTimeout(search.timer)
@@ -2789,10 +3429,13 @@ const paneInput = $('pane-prompt')
 function setPanes(p) {
   panes.list = p.panes ?? []
   panes.updated = p.updated ? Date.parse(p.updated) : null
+  panes.silent = (p.providers ?? []).filter(x => !x.ok).map(x => x.name)
   $('panes-dot').hidden = !panes.list.some(x => x.status === 'blocked')
+  guessNeeds()
   if (panes.open && panes.id == null) renderPaneList()
   if (panes.open && panes.id != null) {
     const cur = panes.list.find(x => x.id === panes.id)
+    if (cur && !cur.stale && panes.gone) { panes.gone = false; $('pane-ended').hidden = true; renderPaneView(); pollPaneScreen() } // it's back
     if (cur) setPaneStatus(cur.status)
     if (cur?.agent === 'claude') $('pane-hist').hidden = false // opened (from a push) before the list came
     renderTermBtn()
@@ -2803,7 +3446,13 @@ function setPanes(p) {
     }
     renderFleet()
     // The session ended: the view falls back to its first topic.
-    if (!cur && wide.matches) { if (state.home) openHome(state.home); else switchThread(null) }
+    // What was typed and its last words stay on screen, as on the phone, until something else is opened.
+    // Not while a multiplexer is silent: it may well be there (its screen says when it's gone).
+    if (!cur && wide.matches && !panes.gone && !panes.silent.length) {
+      if (paneInput.value.trim() || chatShown()) paneGone()
+      else if (state.home) openHome(state.home)
+      else switchThread(null)
+    }
   }
   if (panePick.open) renderPanePick()
   renderNav()
@@ -2834,10 +3483,12 @@ function openPanes(id = null) {
 }
 function showPane(id = null) {
   if (search.open) closeSearch()
+  if (wide.matches) needs.hide() // on the phone the session opens over it, and Done comes back to it
   panes.open = true
   $('panes').hidden = false
   $('app').classList.add('pane-on')
   $('panes-btn').classList.add('active'); $('panes-btn').setAttribute('aria-pressed', 'true')
+  panes.fromList = false
   $('panes-close').textContent = S.sessionsDone
   closeSuggest()
   $('pane-pick-title').textContent = S.sessions
@@ -2846,6 +3497,7 @@ function showPane(id = null) {
   loadPanes()
 }
 function closePanes() {
+  parkPane()
   leaveShell()
   stopPaneScreen()
   panes.open = false
@@ -2861,12 +3513,16 @@ function closePanes() {
   applyPendingUpdate()
 }
 function showPaneList() {
+  parkPane()
   leaveShell()
   stopPaneScreen()
   panes.id = null
+  panes.fromList = false
+  $('panes-close').textContent = S.sessionsDone
   renderTermBtn()
   paneInput.blur()
   $('pane-screen').hidden = true
+  $('pane-view-btn').hidden = true
   $('panes-list-body').hidden = false
   renderPaneList()
 }
@@ -2875,11 +3531,17 @@ const paneIcon = p => {
   const key = projectKey(p.project)
   return { name: S.projectName(p.project ?? p.agent ?? '?'), icon: key === selfName() ? 'icons/icon-192.png' : state.peers.find(x => projectKey(x.project) === key)?.icon ?? state.projectIcons[key] ?? null }
 }
-const paneRow = (p, onclick, current = false) => h('li', {}, h('button', { type: 'button', class: `peer pane-row ${p.status}${current ? ' current' : ''}`, 'aria-current': current ? 'true' : null, onclick },
+/** What a waiting session asks, under its name. */
+function askLine(p) {
+  const q = p.status === 'blocked' && !p.stale && p.agent !== 'shell' ? needs.ask(p.id, p.changed, () => { if (panes.open && panes.id == null) renderPaneList(); if (panePick.open) renderPanePick() }) : null
+  return q ? h('span', { class: 'peer-detail ask-line' }, q.about && /^(Do|Would) you /.test(q.prompt) ? q.about.replace(/\s+/g, ' ') : q.prompt) : null // "Do you want to proceed?" says nothing without the command
+}
+const paneRow = (p, onclick, current = false) => h('li', {}, h('button', { type: 'button', class: `peer pane-row ${p.status}${p.stale ? ' stale' : ''}${current ? ' current' : ''}`, 'aria-current': current ? 'true' : null, onclick },
   sessionIcon(p),
   h('span', { class: 'peer-main' },
-    h('span', { class: 'peer-name' }, p.title, h('span', { class: 'peer-state' }, S.paneStatus(p.status))),
-    h('span', { class: 'peer-meta pane-meta' }, markEl(p.agent), [p.project, p.agent === 'shell' ? S.terminal.toLowerCase() : p.agent].filter(Boolean).join(' · '))),
+    h('span', { class: 'peer-name' }, p.title, h('span', { class: 'peer-state' }, p.stale ? S.lastSeen(S.paneStatus(p.status)) : S.paneStatus(p.status))),
+    h('span', { class: 'peer-meta pane-meta' }, markEl(p.agent), [p.project, p.agent === 'shell' ? S.terminal.toLowerCase() : p.agent, p.changed && p.status !== 'working' ? agoText(Date.now() - p.changed) : null].filter(Boolean).join(' · ')),
+    askLine(p)),
   dotEl(stateClass(p.status), p.status)))
 function renderPaneList() {
   $('panes-title').textContent = S.sessions
@@ -2887,8 +3549,9 @@ function renderPaneList() {
   const ul = $('pane-list')
   const share = shareButton()
   const head = share ? [h('li', { class: 'share-row' }, share)] : []
-  if (!panes.list.length) return ul.replaceChildren(...head, h('li', { class: 'peer-empty' }, S.noPanes))
-  ul.replaceChildren(...head, ...sortedPanes().map(p => paneRow(p, () => openPane(p.id))))
+  if (panes.silent?.length) head.push(h('li', { class: 'peer-empty' }, S.panesNoAnswer(panes.silent)))
+  if (!panes.list.length) return ul.replaceChildren(...head, panes.silent?.length ? '' : h('li', { class: 'peer-empty' }, S.noPanes))
+  ul.replaceChildren(...head, ...sortedPanes().map(p => paneRow(p, () => { panes.fromList = true; openPane(p.id); $('panes-close').textContent = S.sessions })))
 }
 // The fleet strip over a pane's screen: a dot and a count per state; tap it to switch.
 function renderFleet() {
@@ -2922,10 +3585,14 @@ function stepPane(dir) {
   if (wide.matches) selectSession(next); else openPane(next)
 }
 function openPane(id) {
+  parkPane()
   leaveShell(id)
   stopPaneScreen()
   panes.id = id
   panes.gone = false
+  setPaneAway(false); panes.readAt = 0
+  $('pane-ended').hidden = true
+  panes.folded = false; panes.unseen = false; renderPaneNew()
   panes.status = null
   panes.raw = null
   panes.stick = true
@@ -2945,7 +3612,7 @@ function openPane(id) {
   panes.view = panes.chat ? 'chat' : 'screen'
   panes.screenStatus = null
   panes.diffOpen = new Set()
-  clearPaneAtts() // pictures picked for another session don't follow
+  takePane(id)
   resetHist(p)
   renderPaneView()
   if (panes.chat) loadEarlier() // the newest turns, at once
@@ -2955,6 +3622,44 @@ function openPane(id) {
   renderFleet()
   setPaneStatus(p?.status ?? null)
   pollPaneScreen()
+}
+// What's typed for a session stays with it, as a topic's draft does: the text on the device, its
+// pictures and a dictation under review while the app is open. A terminal's line goes with the terminal.
+const parkedPanes = new Map()
+const paneDraftKey = id => `pane-draft:${id}`
+function savePaneDraft(id = panes.id, text = paneInput.value) {
+  if (id == null || panes.shell) return
+  if (text.trim()) store.set(paneDraftKey(id), text); else try { localStorage.removeItem(paneDraftKey(id)) } catch {}
+}
+function parkPane() {
+  if (panes.id != null) {
+    savePaneDraft()
+    if (panes.shell) clearPaneAtts()
+    else if (panes.atts.length || paneDict.d) parkedPanes.set(panes.id, { atts: panes.atts, dict: paneDict.d, busy: paneDict.busy, status: $('pane-dict-status').textContent })
+    else parkedPanes.delete(panes.id)
+  }
+  panes.atts = []; paneDict.d = null; paneDict.busy = false
+  paneInput.value = ''; paneInput.readOnly = false
+  $('pane-dict').hidden = true
+  renderPaneAtts()
+}
+function takePane(id) {
+  const d = parkedPanes.get(id)
+  parkedPanes.delete(id)
+  paneInput.value = panes.shell ? '' : store.get(paneDraftKey(id), '')
+  panes.atts = d?.atts ?? []; renderPaneAtts()
+  paneDict.d = d?.dict ?? null; paneDict.busy = !!d?.busy
+  paneInput.readOnly = paneDict.busy
+  if (paneDict.d) {
+    showPaneDict(d.status, paneDict.busy)
+    for (const b of $('pane-dict-toggle').children) b.setAttribute('aria-pressed', String(b.dataset.mode === paneDict.d.mode))
+  }
+  growPaneInput()
+}
+/** A prompt went out to a session: its draft is done with, also when another one is open by now. */
+function donePane(id) {
+  if (panes.id === id) { paneInput.value = ''; clearPaneAtts(); clearPaneDict(); growPaneInput() } else parkedPanes.delete(id)
+  try { localStorage.removeItem(paneDraftKey(id)) } catch {}
 }
 function stopPaneScreen() {
   clearTimeout(panes.timer); panes.seq++
@@ -2969,12 +3674,14 @@ async function pollPaneScreen() {
     try {
       const s = await api(`api/panes/${encodeURIComponent(id)}/screen?lines=150&ansi=1`)
       if (seq !== panes.seq) return
+      setPaneAway(false)
       panes.screenStatus = s.status // what the session was doing when this screen was read
       renderPaneText(s.ansi ?? s.text) // a hub before colors sends text only
       setPaneStatus(s.status)
     } catch (e) {
       if (seq !== panes.seq) return
       if (e.status === 404) return paneGone() // it ended: stop polling
+      if (++panes.misses >= 2) setPaneAway(true) // one miss is a hiccup
     }
     await tail
   }
@@ -2995,12 +3702,17 @@ function monoAdvance(el) {
   probe.remove()
   return monoRatio
 }
+const screenSelected = () => { const s = getSelection(); return !!s && !s.isCollapsed && $('pane-lines').contains(s.anchorNode) }
+document.addEventListener('selectionchange', () => { if (panes.held && !screenSelected()) { panes.held = false; if (panes.raw != null) renderPaneText(panes.raw, true) } })
 function renderPaneText(raw, force = false) {
   if (raw === panes.raw && !force) return
   panes.raw = raw
   renderWorking()
   if (chatShown()) return // laid out when the screen is shown (Screen, or a dialog with no card)
   const box = $('pane-text'), out = $('pane-lines')
+  // Text selected on the screen stays selected: the screen waits until it's let go.
+  if (!force && screenSelected()) { panes.held = true; return }
+  panes.held = false
   let lines = parseAnsi(raw)
   // With the dialog shown as a card, the screen shows what led up to it (the whole
   // screen again with the keys on, to check the card against).
@@ -3066,7 +3778,13 @@ function renderPaneText(raw, force = false) {
     }
     if (i === diffEnd) { into = nodes; diffEnd = -1 }
   })
-  out.replaceChildren(...nodes)
+  // Lines that say the same stay in place, so only what changed is drawn again.
+  const old = [...out.children]
+  let top = 0, end = 0
+  while (top < old.length && top < nodes.length && old[top].isEqualNode(nodes[top])) top++
+  while (end < old.length - top && end < nodes.length - top && old.at(-1 - end).isEqualNode(nodes.at(-1 - end))) end++
+  for (const n of old.slice(top, old.length - end)) n.remove()
+  out.children[top] ? out.children[top].before(...nodes.slice(top, nodes.length - end)) : out.append(...nodes.slice(top, nodes.length - end))
   if (panes.stick) paneToBottom()
 }
 // Follow the bottom unless the user scrolled up to read; scrolling back down follows again.
@@ -3075,11 +3793,21 @@ function renderPaneText(raw, force = false) {
 let paneTop = 0
 // The app's own jumps to the bottom note where they land, so their scroll event (which can come
 // a frame later, after a card has shrunk the box) doesn't read as the user scrolling up.
+/** Scrolled up: a way back to the newest, which says when something came in below. */
+function renderPaneNew() {
+  const b = $('pane-new'), el = $('pane-text')
+  b.hidden = panes.stick || el.scrollHeight - el.scrollTop - el.clientHeight < 200
+  b.textContent = panes.unseen ? S.paneNewReply : S.jumpLatest
+  b.classList.toggle('news', !!panes.unseen)
+}
+$('pane-new').onclick = () => { panes.stick = true; panes.unseen = false; paneToBottom(); renderPaneNew() }
 function paneToBottom() { const b = $('pane-text'); b.scrollTop = b.scrollHeight; paneTop = Math.round(b.scrollTop) }
 $('pane-text').addEventListener('scroll', e => {
   const el = e.currentTarget, top = Math.round(el.scrollTop), moved = top !== paneTop
   paneTop = top
   if (moved) panes.stick = el.scrollHeight - el.scrollTop - el.clientHeight < 40
+  if (panes.stick) panes.unseen = false
+  renderPaneNew()
   if (chatShown() && el.scrollTop < 300 && panes.hist?.state === 'more') loadEarlier() // the chat goes back as you scroll
 }, { passive: true })
 // A new width (rotation, a split window) refits the font; a new height (the keyboard, a
@@ -3129,7 +3857,7 @@ function openTerminal() {
       const code = e.body?.code
       toast(code === 'too_many' ? S.shellTooMany : code === 'lock_off' ? S.shellLockOff : code === 'no_folder' ? S.shellNoFolder : S.shellOpenFailed, 4000)
     }
-  }, () => toast(S.stepupFailed))
+  }, e => toast(stepupWhy(e), 4000))
 }
 // Closing goes back to the session it was opened from (leaving the terminal closes it).
 function closeTerminal() {
@@ -3158,7 +3886,7 @@ function openShareSheet() {
     } catch (e) {
       $('share-list').replaceChildren(h('li', { class: 'peer-empty' }, e.body?.code === 'stepup' ? S.shellStepup : S.shareFailed))
     }
-  }, () => toast(S.stepupFailed))
+  }, e => toast(stepupWhy(e), 4000))
 }
 async function shareTerminal(id) {
   try {
@@ -3175,7 +3903,7 @@ async function shareTerminal(id) {
 /** Resolves when the open shell may be typed into: at once, or after Face ID (started in the tap). */
 function shellArmed() {
   if (!panes.shell || !lockState.enabled || Date.now() - panes.armedAt < SHELL_ARM_MS) return Promise.resolve()
-  return stepUp().then(() => { panes.armedAt = Date.now() }, e => { toast(S.stepupFailed); throw Object.assign(e ?? new Error('stepup'), { stepup: true }) })
+  return stepUp().then(() => { panes.armedAt = Date.now() }, e => { toast(stepupWhy(e), 4000); throw Object.assign(e ?? new Error('stepup'), { stepup: true }) })
 }
 /** A shell's refusal (Face ID needed, the lock off): handled here, true if it was one. */
 function shellRefused(e) {
@@ -3206,15 +3934,17 @@ function renderShellConfirm() {
   const box = $('pane-shell-confirm'), c = panes.confirm
   box.hidden = !c
   if (!c) return box.replaceChildren()
+  const id = panes.id // the terminal it was asked about, whatever is open after Face ID
   const run = async () => {
     panes.confirm = null; renderShellConfirm()
     try {
       await shellArmed()
-      await paneWrite('prompt', { text: c.text, confirm: true })
+      await paneWrite('prompt', { text: c.text, confirm: true }, id)
+      if (panes.id !== id) return donePane(id)
       panes.armedAt = Date.now()
       if (paneInput.value === c.text) { paneInput.value = ''; growPaneInput(); refreshPaneSend() }
       setTimeout(pollPaneScreen, 300)
-    } catch (e) { if (!shellRefused(e)) paneWriteFailed(e) }
+    } catch (e) { if (!shellRefused(e)) paneWriteFailed(e, id) }
   }
   box.replaceChildren(h('div', { class: 'card question pane-card permission' },
     h('div', { class: 'q-prompt' }, S.shellConfirmTitle),
@@ -3286,6 +4016,7 @@ async function pollTail() {
       }
       hs.end = r.end
       appendHist(r.items)
+      if (r.items.length && !panes.stick) { panes.unseen = true; renderPaneNew() }
       applyQueue(r.items)
       for (const tid of r.errors ?? []) $('pane-hist-items').querySelector(`.ph-tool[data-tid="${CSS.escape(tid)}"]`)?.classList.add('error')
       if (!r.more) break
@@ -3402,7 +4133,7 @@ function histNodes(items) {
     if (it.kind === 'user') {
       const { text, pictures } = picturesOf(it.text) // sent from here with pictures: show them, not their paths
       out.push(h('div', { class: 'ph ph-user' }, it.ts ? h('span', { class: 'ph-time' }, histTime(it.ts)) : null, text || null,
-        pictures.length ? h('div', { class: 'ph-pics' }, ...pictures.map((id, i) => h('img', { src: fileUrl(id), alt: S.panePicture, loading: 'lazy', onclick: () => openViewer(pictures, i), onerror: e => e.target.replaceWith(h('span', { class: 'ph-pic-gone' }, S.panePicture)) }))) : null))
+        pictures.length ? h('div', { class: 'ph-pics' }, ...pictures.map((id, i) => h('img', { src: thumbUrl(id), alt: S.panePicture, loading: 'lazy', onclick: () => openViewer(pictures, i), onerror: e => e.target.replaceWith(h('span', { class: 'ph-pic-gone' }, S.panePicture)) }))) : null))
     }
     else if (it.kind === 'assistant') out.push(addCopyButtons(h('div', { class: 'ph ph-assistant md', html: md(it.text) })))
     else if (it.kind === 'peer') out.push(h('div', { class: 'ph ph-peer' }, h('b', {}, it.name), it.text))
@@ -3411,14 +4142,26 @@ function histNodes(items) {
   flush()
   return out
 }
+// Two reads in a row failed: what's on screen may be old, so it says so and can't be answered.
+function setPaneAway(on) {
+  if (!on) { panes.misses = 0; panes.readAt = Date.now() }
+  const el = $('pane-away')
+  if (on) el.textContent = S.paneAway(panes.readAt ? Date.now() - panes.readAt : null)
+  if (panes.away === on) return
+  panes.away = on
+  el.hidden = !on
+  $('pane-dialog').inert = on
+  $('pane-screen').classList.toggle('away', on)
+}
 function paneGone() {
+  setPaneAway(false)
   panes.gone = true
   renderTermBtn()
   panes.raw = null
   panes.dialog = null; panes.dlgSig = ''; panes.dlgInput = null
   renderDialog()
-  $('pane-lines').replaceChildren(h('div', { class: 'tl gone' }, S.paneGone))
-  panes.view = 'screen' // where it says it ended
+  if (!chatShown()) $('pane-lines').replaceChildren(h('div', { class: 'tl gone' }, S.paneGone))
+  $('pane-ended').hidden = false; $('pane-ended').textContent = S.paneEnded(timeFmt.format(Date.now()))
   setPaneStatus(null)
 }
 function setPaneStatus(st) {
@@ -3446,8 +4189,10 @@ function updateDialog() {
   if (sig !== panes.dlgSig) {
     const hadCard = !!panes.dialog
     panes.dlgSig = sig
+    if (questionKey(dialog) !== questionKey(panes.dialog)) panes.folded = false // another question
     panes.dialog = dialog
     panes.dlgBusy = null
+    if (dialog && !panes.stick) { panes.unseen = true; renderPaneNew() }
     if (!dialog?.options.some(o => o.input && o.n === panes.dlgInput?.n)) panes.dlgInput = null
     if (hadCard !== !!dialog) panes.keysOn = null // back to automatic
     renderDialog()
@@ -3463,9 +4208,10 @@ function refreshPaneChrome() {
   // While a chat session works, a prompt queues, as one typed at the desk does (Claude Code takes
   // it in mid-turn or as the next turn).
   const busy = panes.chat && panes.status === 'working' && !card
-  paneInput.disabled = panes.gone || ((blocked || card) && !typing)
+  paneInput.disabled = !panes.gone && (blocked || card) && !typing
+  paneInput.readOnly = panes.gone || paneDict.busy // what was typed for it can still be copied
   $('pane-attach').hidden = !panes.chat || panes.gone || paneInput.disabled // off with the line: room for its hint
-  paneInput.placeholder = panes.shell ? S.shellPrompt : typing ? S.paneTypeHint : card ? S.paneCardHint : blocked ? S.paneBlockedHint : busy ? S.paneQueueHint : S.panePrompt
+  paneInput.placeholder = panes.shell ? S.shellPrompt : typing ? S.paneTypeHint : card ? S.paneCardHint : blocked ? (chatShown() ? S.paneReadingHint : S.paneBlockedHint) : busy ? S.paneQueueHint : S.panePrompt
   renderPaneView()
   // The suggested next prompt: dim in Claude Code's input box while it waits for one.
   panes.suggestion = panes.chat && !panes.gone && !blocked && !card && panes.status !== 'working' && panes.raw != null ? inputBox(panes.raw)?.suggestion || null : null
@@ -3481,16 +4227,25 @@ function refreshPaneChrome() {
   for (const b of $('pane-keys').querySelectorAll('.pane-key')) b.disabled = panes.gone
   refreshPaneSend()
 }
+const PANE_CONTEXT_LINES = 8
 function renderDialog() {
   const box = $('pane-dialog'), d = panes.dialog
   box.hidden = !d
   if (!d) return box.replaceChildren()
   const busy = panes.dlgBusy != null
-  const card = h('div', { class: `card question pane-card ${d.kind}` },
-    h('div', { class: 'pane-card-kicker' }, [S.paneDialogKind(d.kind), d.header].filter(Boolean).join(' · ')))
+  // Folded to a line, so what it's about can be read behind it.
+  const fold = h('button', { type: 'button', class: 'pane-card-kicker', 'aria-expanded': String(!panes.folded), onclick: () => { panes.folded = !panes.folded; renderDialog(); if (panes.stick) paneToBottom() } },
+    h('span', {}, [S.paneDialogKind(d.kind), d.header].filter(Boolean).join(' · ')), h('span', { class: 'pane-card-fold' }, panes.folded ? S.paneAnswer : S.paneFold))
+  const card = h('div', { class: `card question pane-card ${d.kind}${panes.folded ? ' folded' : ''}` }, fold)
+  if (panes.folded) { card.append(h('p', { class: 'q-prompt' }, d.prompt)); return box.replaceChildren(card) }
   if (d.tabs) card.append(h('div', { class: 'card-chips' }, d.tabs.map(t => h('span', { class: `qchip${t.done ? ' done' : ''}` }, `${t.done ? '✓ ' : ''}${t.label}`))))
   if (d.title) card.append(h('div', { class: 'pane-card-title' }, d.title))
-  if (d.context.length) card.append(h('pre', { class: 'pane-card-context' }, d.context.join('\n')))
+  if (d.context.length) {
+    // All of a command shows before Yes: a long one opens with a tap that says how much more there is.
+    const more = d.context.length - PANE_CONTEXT_LINES, whole = more <= 1 || panes.wholeFor === panes.dlgSig
+    card.append(h('pre', { class: 'pane-card-context' }, (whole ? d.context : d.context.slice(0, PANE_CONTEXT_LINES)).join('\n')))
+    if (!whole) card.append(h('button', { type: 'button', class: 'pane-card-more', onclick: () => { panes.wholeFor = panes.dlgSig; renderDialog() } }, S.moreLines(more)))
+  }
   card.append(h('p', { class: 'q-prompt' }, d.prompt))
   const opts = h('div', { class: 'options' })
   for (const o of d.options) {
@@ -3503,7 +4258,7 @@ function renderDialog() {
       h('div', { class: 'body' },
         h('div', { class: 'label' }, o.label, o.recommended ? h('span', { class: 'tag' }, S.recommended) : null),
         o.description ? h('div', { class: 'desc' }, o.description) : null),
-      d.plain ? null : h('span', { class: 'opt-n', 'aria-hidden': 'true' }, o.n)))
+      d.plain || d.kind === 'permission' ? null : h('span', { class: 'opt-n', 'aria-hidden': 'true' }, o.n)))
   }
   card.append(opts, h('div', { class: 'card-foot pane-card-foot' },
     h('button', { type: 'button', class: 'text-btn', disabled: busy, onclick: cancelDialog }, `${S.paneCancel} (Esc)`),
@@ -3511,11 +4266,18 @@ function renderDialog() {
   box.replaceChildren(card)
 }
 const paneSleep = ms => new Promise(r => setTimeout(r, ms))
-async function sendPaneKeys(keys) {
-  for (let i = 0; i < keys.length; i += 8) await paneWrite('keys', { keys: keys.slice(i, i + 8) })
+/** `d`: the question these keys answer. The hub sends them only while the screen still asks it. */
+async function sendPaneKeys(keys, id = panes.id, d = null) {
+  const moves = keys.some(k => k === 'up' || k === 'down') // counted from the focused option, so that must hold too
+  for (let i = 0; i < keys.length; i += 8) await paneWrite('keys', { keys: keys.slice(i, i + 8), ...(d && !i ? { expect: questionKey(d), ...(moves ? { cursor: d.cursor } : {}) } : {}) }, id)
 }
-function paneWriteFailed(e) {
-  if (e.status === 404) paneGone(); else toast(S.paneSendFailed)
+function paneWriteFailed(e, id = panes.id) {
+  if (id !== panes.id) return toast(S.paneSendFailed) // about a session that's no longer on screen
+  if (e.status === 404) return paneGone()
+  if (e.body?.code !== 'question_changed') return toast(S.paneSendFailed)
+  toast(S.paneQuestionChanged, 5000)
+  panes.dlgInput = null
+  pollPaneScreen() // the one it asks now
 }
 async function pickDialogOption(o) {
   const d = panes.dialog
@@ -3531,10 +4293,11 @@ async function pickDialogOption(o) {
   panes.dlgInput = null
   panes.dlgBusy = o.n
   renderDialog(); refreshPaneChrome()
+  const id = panes.id
   try {
-    await sendPaneKeys(keys)
+    await sendPaneKeys(keys, id, d)
     setTimeout(pollPaneScreen, 250)
-  } catch (e) { panes.dlgBusy = null; renderDialog(); paneWriteFailed(e); return }
+  } catch (e) { if (panes.id === id) { panes.dlgBusy = null; renderDialog(); refreshPaneChrome() } paneWriteFailed(e, id); return }
   // Busy until the screen moves on (updateDialog), or a few seconds if it doesn't.
   setTimeout(() => { if (panes.dlgBusy === o.n && panes.dialog === d) { panes.dlgBusy = null; renderDialog() } }, 4000)
 }
@@ -3542,14 +4305,14 @@ async function pickDialogOption(o) {
 async function nextDialogStep() {
   if (!panes.dialog || panes.dlgBusy != null) return
   panes.dlgInput = null
-  try { await sendPaneKeys(['right']); setTimeout(pollPaneScreen, 250) }
+  try { await sendPaneKeys(['right'], panes.id, panes.dialog); setTimeout(pollPaneScreen, 250) }
   catch (e) { paneWriteFailed(e) }
   refreshPaneChrome()
 }
 async function cancelDialog() {
   if (!panes.dialog || panes.dlgBusy != null) return
   panes.dlgInput = null
-  try { await sendPaneKeys(['esc']); toast(S.paneSent, 1200); setTimeout(pollPaneScreen, 250) }
+  try { await sendPaneKeys(['esc'], panes.id, panes.dialog); toast(S.paneSent, 1200); setTimeout(pollPaneScreen, 250) }
   catch (e) { paneWriteFailed(e) }
   refreshPaneChrome()
 }
@@ -3559,18 +4322,20 @@ async function sendDialogText(text) {
   const keys = d && keysFor(d, o)
   if (!keys) { toast(S.paneTypeFailed); panes.keysOn = true; return refreshPaneChrome() }
   $('pane-send').disabled = true
+  const id = panes.id
   try {
-    if (keys.length) { await sendPaneKeys(keys); await paneSleep(200) } // let the dialog move its focus first
-    await paneWrite('text', { text })
+    if (keys.length) { await sendPaneKeys(keys, id, d); await paneSleep(200) } // let the dialog move its focus first
+    await paneWrite('text', { text, expect: questionKey(d) }, id)
     await paneSleep(150)
-    await paneWrite('keys', { keys: ['enter'] })
-    paneInput.value = ''; clearPaneDict(); growPaneInput()
+    await paneWrite('keys', { keys: ['enter'] }, id)
+    donePane(id)
+    if (panes.id !== id) return
     panes.dlgInput = null
     panes.dlgBusy = o.n
     renderDialog()
     toast(S.paneSent, 1200)
     setTimeout(pollPaneScreen, 300)
-  } catch (e) { paneWriteFailed(e) }
+  } catch (e) { paneWriteFailed(e, id) }
   refreshPaneChrome()
 }
 // While a chat session works, the send button is Stop: the session's Esc, as the Esc key is on a
@@ -3585,7 +4350,7 @@ function refreshPaneSend() {
   b.classList.toggle('stop', stop)
   b.setAttribute('aria-label', stop ? S.paneStop : S.panePrompt)
   b.title = stop ? S.paneStop : ''
-  b.disabled = !stop && (paneInput.disabled || empty || loading || paneDict.busy)
+  b.disabled = panes.gone || !stop && (paneInput.disabled || empty || loading || paneDict.busy)
   // Empty line: the mic takes the send button's place, as in the composer. It dictates
   // (speech → refined prompt to review), so it needs the hub's transcriber.
   const showMic = !stop && empty && !panes.atts.length && !paneInput.disabled && !paneDict.busy && dictation.on && !!(navigator.mediaDevices && window.MediaRecorder)
@@ -3628,7 +4393,7 @@ function paneAttach(files) {
   renderPaneAtts(); refreshPaneSend()
 }
 function paneUpload(a) {
-  if (!panes.atts.includes(a)) panes.atts.push(a)
+  if (!panes.atts.includes(a) && ![...parkedPanes.values()].some(d => d.atts.includes(a))) panes.atts.push(a)
   a.status = 'uploading'; a.progress = 0
   const fd = new FormData()
   fd.append('file', a.file, a.file.name || 'picture.png')
@@ -3701,6 +4466,7 @@ function setPaneDictMode(mode) {
 }
 for (const b of $('pane-dict-toggle').children) b.addEventListener('click', () => setPaneDictMode(b.dataset.mode))
 async function dictatePane(file) {
+  const id = panes.id
   const d = paneDict.d = { raw: null, refined: null, mode: 'refined', prefix: '', edits: {} }
   paneDict.busy = true
   showPaneDict(S.dictTranscribing, true)
@@ -3708,10 +4474,17 @@ async function dictatePane(file) {
   refreshPaneSend()
   try {
     const meta = await uploadFile(file)
-    const r = await api('api/dictate', { method: 'POST', body: JSON.stringify({ file: meta.id }) })
-    if (paneDict.d !== d) return // sent, cleared or switched meanwhile
+    const r = await api('api/dictate', { method: 'POST', timeout: 300_000, body: JSON.stringify({ file: meta.id }) })
+    const away = parkedPanes.get(id)
+    if (paneDict.d !== d && away?.dict !== d) return // sent or cleared meanwhile
     d.raw = r.raw; d.refined = r.refined
     d.mode = r.refined ? 'refined' : 'raw'
+    if (paneDict.d !== d) { // another session is open: the words wait in this one's draft
+      const was = store.get(paneDraftKey(id), '')
+      d.prefix = was.trim() ? was.replace(/\s*$/, '\n\n') : ''
+      store.set(paneDraftKey(id), d.prefix + (d[d.mode] ?? ''))
+      return Object.assign(away, { busy: false, status: r.refined ? S.dictRefined : S.dictRaw })
+    }
     d.prefix = paneInput.value.trim() ? paneInput.value.replace(/\s*$/, '\n\n') : ''
     paneInput.value = d.prefix + (d[d.mode] ?? '')
     paneDict.busy = false
@@ -3721,6 +4494,7 @@ async function dictatePane(file) {
     growPaneInput(); refreshPaneSend()
     paneInput.focus()
   } catch {
+    if (parkedPanes.get(id)?.dict === d) { Object.assign(parkedPanes.get(id), { dict: null, busy: false }); return toast(S.paneDictFailed, 5000) }
     if (paneDict.d !== d) return
     clearPaneDict()
     toast(S.paneDictFailed, 5000)
@@ -3744,20 +4518,23 @@ function renderPaneKeys() {
     ...S.paneDigits.map(d => key({ label: d }, async b => { await sendPaneKey(d, b); setTimeout(() => panes.digits && fold(false), 500) }))]
   $('pane-keys').replaceChildren(...rows.map(r => h('div', { class: 'pane-keys-row' }, ...r)))
 }
-const paneWrite = (what, body) => api(`api/panes/${encodeURIComponent(panes.id)}/${what}`, { method: 'POST', headers: { 'x-hub-action': '1' }, body: JSON.stringify(body) })
+// `id`: the session it was meant for when tapped. Anything with a wait in it passes that along, never "the open one".
+const paneWrite = (what, body, id = panes.id) => api(`api/panes/${encodeURIComponent(id)}/${what}`, { method: 'POST', headers: { 'x-hub-action': '1' }, body: JSON.stringify(body) })
 async function sendPaneKey(key, btn) {
-  if (panes.id == null || panes.gone) return
+  const id = panes.id
+  if (id == null || panes.gone) return
   btn.classList.remove('sent', 'failed')
   try {
     await shellArmed() // a shell wants Face ID after a pause; it has to start in this tap
-    await paneWrite('keys', { keys: [key] })
+    await paneWrite('keys', { keys: [key] }, id)
+    if (panes.id !== id) return
     if (panes.shell) panes.armedAt = Date.now()
     flashKey(btn, 'sent')
     setTimeout(pollPaneScreen, 250) // show the result without waiting for the next poll
   } catch (e) {
     flashKey(btn, 'failed')
     if (shellRefused(e)) return
-    if (e.status === 404) paneGone(); else toast(S.paneSendFailed)
+    if (e.status === 404 && panes.id === id) paneGone(); else toast(S.paneSendFailed)
   }
 }
 function flashKey(btn, cls) {
@@ -3773,22 +4550,24 @@ $('pane-prompt-form').addEventListener('submit', async e => {
   if ((!text.trim() && !files.length) || paneInput.disabled || panes.atts.some(a => a.status === 'uploading')) return
   if (panes.dlgInput) return sendDialogText(text)
   $('pane-send').disabled = true
+  const id = panes.id
   try {
     await shellArmed()
-    await paneWrite('prompt', files.length ? { text, files } : { text })
+    await paneWrite('prompt', files.length ? { text, files } : { text }, id)
+    if (panes.id !== id) return donePane(id)
     if (panes.shell) panes.armedAt = Date.now()
     panes.sentAt = Date.now()
     setTimeout(refreshPaneSend, STOP_GUARD_MS + 50) // Stop, once the moment after the send is over
-    paneInput.value = ''
-    clearPaneAtts()
-    clearPaneDict()
-    growPaneInput()
+    donePane(id)
     if (!chatShown()) toast(S.paneSent, 1200) // the chat shows the prompt itself, where a toast would cover it
     panes.stick = true // the chat follows to the prompt just sent
     setTimeout(pollPaneScreen, 300)
   } catch (err) {
+    if (panes.id !== id) return toast(S.paneSendFailed)
     if (err.body?.code === 'confirm') { panes.confirm = { text, reason: err.body.reason }; renderShellConfirm() }
     else if (shellRefused(err)) {}
+    else if (err.body?.code === 'maybe') { toast(S.paneMaybe, 8000); setTimeout(pollPaneScreen, 300) }
+    else if (err.body?.code === 'typed') { donePane(id); panes.keysOn = true; refreshPaneChrome(); toast(S.paneTyped, 8000) } // sent again it would stand there twice
     else if (err.status === 409) { toast(S.paneBlocked); setPaneStatus('blocked') }
     else if (err.status === 404) paneGone()
     else toast(S.paneSendFailed)
@@ -3797,7 +4576,7 @@ $('pane-prompt-form').addEventListener('submit', async e => {
 })
 // Return adds a line on the phone; with a hardware keyboard, Enter sends and Shift+Enter adds a line.
 function growPaneInput() { paneInput.style.height = 'auto'; paneInput.style.height = Math.min(paneInput.scrollHeight + 2, innerHeight * 0.3) + 'px' }
-paneInput.addEventListener('input', () => { growPaneInput(); refreshPaneSend() })
+paneInput.addEventListener('input', () => { growPaneInput(); refreshPaneSend(); savePaneDraft() })
 paneInput.addEventListener('keydown', e => {
   if (e.isComposing || e.keyCode === 229) return
   if (e.key === 'Tab' && !e.shiftKey && !paneInput.value && !$('pane-suggest').hidden) { e.preventDefault(); return takeSuggestion() }
@@ -3809,7 +4588,7 @@ $('pane-keys-btn').onclick = () => {
   if (panes.dialog && panes.raw != null) renderPaneText(panes.raw, true) // the whole screen with the keys
 }
 $('panes-btn').onclick = () => openPanes() // the phone's: wide windows have none (the topic's session button, the sidebar's Sessions)
-$('panes-close').onclick = closePanes
+$('panes-close').onclick = () => { if (panes.id != null && panes.fromList && !wide.matches) showPaneList(); else closePanes() }
 $('pane-fleet').onclick = openPanePick
 // A sideways swipe on the header or the fleet strip steps to the next or previous session.
 for (const el of [$('panes-heading'), $('pane-fleet')]) {
@@ -3945,13 +4724,21 @@ const scheduledSheet = makeSheet($('scheduled-sheet'))
 const topicsSheet = makeSheet($('topics-sheet'))
 const docSheet = makeSheet($('doc-sheet'))
 const scopeSheet = makeSheet($('scope-sheet'))
+// Esc is the session's only from the session itself (or with nothing focused), not from the sidebar or a list beside it.
+let escClosed = 0 // when an Esc last closed something over the session
+const inSession = el => !el || el === document.body || $('panes').contains(el)
 addEventListener('keydown', e => {
-  if (e.key === 'Escape' && openSheets.length && !state.viewerOpen) { e.preventDefault(); openSheets.at(-1).hide() }
-  else if (e.key === 'Escape' && search.open && !state.viewerOpen && !e.isComposing) { e.preventDefault(); closeSearch() }
+  if (e.key === 'Escape' && !$('lock-screen').hidden) return
+  if (e.key === 'Escape' && openSheets.length && !state.viewerOpen) { e.preventDefault(); escClosed = Date.now(); openSheets.at(-1).hide() }
+  else if (e.key === 'Escape' && needs.open && !panes.open && !state.viewerOpen && !e.isComposing) { e.preventDefault(); needs.hide() }
+  else if (e.key === 'Escape' && search.open && !state.viewerOpen && !e.isComposing) { e.preventDefault(); escClosed = Date.now(); closeSearch() }
   // A session open: Esc is the session's, as in a terminal (stops it while it works, cancels a
   // dialog); a sheet, search, the picture viewer or a recording take it first, as above. The list
   // (and a terminal or an ended session) on a narrow window still closes.
-  else if (e.key === 'Escape' && panes.open && !$('pane-screen').hidden && !panes.shell && !panes.gone && !state.viewerOpen && !e.isComposing) { e.preventDefault(); if (!e.repeat) sendPaneEsc() }
+  else if (e.key === 'Escape' && panes.open && !$('pane-screen').hidden && !panes.shell && !panes.gone && !state.viewerOpen && !e.isComposing) {
+    // Esc twice to close search is not a stop: with nothing focused, the second one is let go.
+    if (!inSession(document.activeElement) || (Date.now() - escClosed < 2000 && !$('panes').contains(document.activeElement))) return
+    e.preventDefault(); if (!e.repeat) sendPaneEsc() }
   else if (e.key === 'Escape' && panes.open && !wide.matches && !state.viewerOpen && !e.isComposing) { e.preventDefault(); closePanes() }
 })
 
@@ -4156,14 +4943,14 @@ function renderPresence() {
   el.hidden = !show
   if (show) {
     $('typing-detail').textContent = text
-    if (wasHidden && pinned) scrollToBottom()
+    if (wasHidden && anchor.atEnd) scrollToBottom()
   }
   const sig = JSON.stringify([...liveThreads().keys()])
   if (sig !== state.liveSig) { state.liveSig = sig; renderNav() }
 }
 const presenceText = p => p.detail ? `${p.detail}…`.replace(/…+$/, '…') : (p.state === 'working' ? S.working : S.thinking)
 const hubLost = () => $('conn').classList.contains('lost')
-const sendFailed = () => state.outbox.some(p => p.failed)
+const sendFailed = () => outbox.list().some(p => p.failed)
 // The agent's dot: green while working, empty when idle, red when the hub is lost or a send failed.
 const agentDot = () => hubLost() || sendFailed() ? 'red' : state.agentActive ? 'green' : 'quiet'
 const agentLine = () => hubLost() ? S.reconnecting : sendFailed() ? S.notSent.split(' · ')[0] : state.agentPresence ?? null
@@ -4179,7 +4966,9 @@ function setListening(l) { state.listening = l; renderListening() }
 function renderListening() {
   const b = $('agent-off'), l = state.listening
   const now = Date.now()
-  const off = !!l && !l.listening && !hubLost() && now - (l.last ?? l.started) > LISTEN_GAP_MS
+  // Set up just now and never heard from: said at once, or the first message seems to go nowhere.
+  const never = !!l && !l.last && ![...state.msgs.values()].some(m => m.sender === 'agent')
+  const off = !!l && !l.listening && !hubLost() && now - (l.last ?? l.started) > (never ? 15_000 : LISTEN_GAP_MS)
   b.hidden = !off
   if (!off) return
   const name = $('app').dataset.name
@@ -4199,8 +4988,8 @@ function setConn(cls, title) {
 }
 function connect() {
   es?.close()
-  es = new EventSource('api/events')
-  es.onopen = () => { clearTimeout(lostTimer); lostTimer = 0; setConn('on', S.connected); setReach(null) }
+  es = new EventSource('api/events?lean=1')
+  es.onopen = () => { clearTimeout(lostTimer); lostTimer = 0; setConn('on', S.connected); setReach(null); catchUp() } // whatever came while it was closed isn't sent again
   es.onerror = () => {
     $('conn').classList.remove('on'); $('conn').title = S.reconnecting
     // iOS drops the stream on every resume: only a gap that lasts counts as an error. Retries
@@ -4219,24 +5008,37 @@ function connect() {
   })
   es.addEventListener('update', e => upsert(JSON.parse(e.data)))
   es.addEventListener('moved', e => {
-    const { ids, thread } = JSON.parse(e.data)
+    const { ids, thread, by } = JSON.parse(e.data)
     // The user's own message that just went out started a new topic: follow it there,
     // so it (and the answer to it) doesn't vanish from the view they're looking at.
     const mine = [...state.msgs.values()].filter(m => m.sender === 'user' && !m.pending)
     const latest = mine.reduce((a, m) => (!a || m.id > a.id ? m : a), null)
     // The main stream (thread null) shows every topic, so nothing vanishes there: stay.
-    if (state.thread != null && thread !== state.thread && latest && ids.includes(latest.id) && Date.now() - Date.parse(latest.ts) < 10 * 60e3) {
-      switchThread(thread)
-      return
+    // Filed by hand, here or on another device, every view stays where it is.
+    if (by !== 'user' && state.thread != null && thread !== state.thread && latest && ids.includes(latest.id) && Date.now() - latest.ts < 10 * 60e3) {
+      // Not while something is being written here: it would stay behind.
+      if (!input.value.trim() && !busyHere() && !state.replyTo && !uploading() && !state.composing) { switchThread(thread); return }
+      toast(S.movedTo(threadTitle(thread)), 8000, { label: S.openTopic, run: () => { $('toast').hidden = true; switchThread(thread) } })
     }
-    if (thread === state.thread || ids.some(id => state.msgs.has(id))) loadLatest()
+    // Moved out of the topic on screen they leave it, in All their label changes; moved in, they're fetched.
+    for (const id of ids) {
+      const m = state.msgs.get(id)
+      if (!m) continue
+      m.thread = thread
+      if (inView(m)) replaceNode(m)
+      else { state.nodes.get(id)?.remove(); state.nodes.delete(id); state.msgs.delete(id) }
+    }
+    updateWaiting()
+    if (thread === state.thread) catchUp()
   })
   es.addEventListener('reaction', e => {
     const { to, reactions } = JSON.parse(e.data)
     const m = state.msgs.get(to)
     if (m) { m.reactions = reactions; replaceNode(m) }
   })
-  es.addEventListener('threads', e => setThreads(JSON.parse(e.data)))
+  es.addEventListener('needs', e => { needsFromHub = true; needs.set(JSON.parse(e.data).items) })
+  es.addEventListener('threads', e => setThreads(JSON.parse(e.data))) // a hub from before threads-changed
+  es.addEventListener('threads-changed', () => { clearTimeout(threadsTimer); threadsTimer = setTimeout(loadThreads, 60) })
   es.addEventListener('commands', e => { state.commands = JSON.parse(e.data).commands; if (suggest.open) updateSuggest() })
   es.addEventListener('peers', e => setPeers(JSON.parse(e.data)))
   es.addEventListener('presence', e => setPresenceState(JSON.parse(e.data)))
@@ -4274,13 +5076,14 @@ function resume() {
   connect()
   catchUp()
   flushOutbox()
+  void keepPush()
 }
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
     // Away longer than the lock allows: cover the screen before anything loads.
-    if (lockState.enabled && Date.now() - lockState.hiddenAt > lockState.idleMin * 60_000) showLock()
-    resume(); markRead()
-  } else { lockState.hiddenAt = Date.now(); saveDraft(); applyPendingUpdate() }
+    if (awayTooLong()) return lockAway()
+    seen(); startNewLine(); resume(); markRead()
+  } else { lockState.hiddenAt = Date.now(); seen(); saveDraft(); savePaneDraft(); applyPendingUpdate() }
 })
 addEventListener('pageshow', e => { if (e.persisted) resume() })
 addEventListener('online', resume)
@@ -4399,21 +5202,44 @@ async function pushSubscription() {
   const reg = await navigator.serviceWorker.getRegistration()
   return reg ? reg.pushManager.getSubscription() : null
 }
-/** Asks for permission and subscribes. Call it straight from a tap (iOS wants the gesture). */
+const canPush = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window
+/** Makes sure the hub can reach this device: registers the browser's address, or makes a new one when
+    that one has ended (the hub remembers) or was made for another hub key. Permission is there already. */
+async function registerPush({ make = true } = {}) {
+  const reg = await navigator.serviceWorker.ready
+  const { key } = await api('api/push/key'), raw = b64ToBytes(key)
+  const sameKey = sub => { const k = sub.options?.applicationServerKey; return !k || (k.byteLength === raw.length && new Uint8Array(k).every((b, i) => b === raw[i])) }
+  const register = async sub => !!sub && !(await api('api/push/subscribe', { method: 'POST', body: JSON.stringify(sub.toJSON()) })).gone
+  let sub = await reg.pushManager.getSubscription()
+  if (sub && sameKey(sub) && await register(sub)) return true
+  if (!make) return false
+  if (sub) await sub.unsubscribe().catch(() => {})
+  sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: raw })
+  return register(sub)
+}
+/** On every start: a device allowed to notify is registered with the hub again, quietly. When that takes
+    a tap (iOS may want one for a new address), say so once: silence is how it went unnoticed before. */
+async function keepPush() {
+  if ((isIOS && !standalone) || !canPush() || Notification.permission !== 'granted') return
+  try { if (await registerPush()) return } catch (e) { if (reach.down || e?.status) return }
+  toast(S.notifyLost, 12000, { label: S.turnOn, run: () => { $('toast').hidden = true; turnOnNotifications() } })
+}
+/** Asks for permission and registers. Call it straight from a tap (iOS wants the gesture). */
 async function turnOnNotifications() {
   if (isIOS && !standalone) return toast(S.installHint, 8000)
-  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) return toast(S.notifyUnsupported)
-  const existing = await pushSubscription()
-  if (existing && Notification.permission === 'granted') return toast(S.notifyOn)
-  const perm = await Notification.requestPermission()
+  if (!canPush()) return toast(S.notifyUnsupported)
+  const perm = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission()
   if (perm !== 'granted') return toast(S.notifyDenied)
+  try { toast(await registerPush() ? S.notifyOn : S.notifyFailed) } catch { toast(S.notifyFailed) }
+}
+async function testNotification() {
   try {
-    const reg = await navigator.serviceWorker.ready
-    const { key } = await api('api/push/key')
-    const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(key) })
-    await api('api/push/subscribe', { method: 'POST', body: JSON.stringify(sub.toJSON()) })
-    toast(S.notifyOn)
-  } catch (e) { toast(String(e.message ?? e)) }
+    const sub = await pushSubscription()
+    const r = sub && await api('api/push/test', { method: 'POST', body: JSON.stringify({ endpoint: sub.endpoint }) })
+    if (r?.ok) return toast(S.testSent, 4000)
+    if (!sub || r?.gone) return toast(await registerPush() ? S.notifyOn : S.notifyFailed, 4000)
+  } catch {}
+  toast(S.testFailed, 4000)
 }
 
 // ---------- passkey lock ----------
@@ -4439,15 +5265,19 @@ async function prefetchLock() {
 }
 const fresh = o => o && Date.now() - o.at < 4 * 60_000 ? o : null
 setInterval(() => { if (!document.hidden && window.PublicKeyCredential) prefetchLock() }, 4 * 60_000)
-async function loadLock() {
+async function loadLock({ ready = true } = {}) {
   try {
-    const st = await api('api/auth/status')
+    const st = await api('api/auth/status', ready ? {} : { timeout: 6000 }) // at the start a silent hub is said soon
     lockState.enabled = st.enabled; lockState.unlocked = st.unlocked; lockState.idleMin = st.idle_min
     lockState.passkeys = st.passkeys ?? []
-  } catch {}
-  await prefetchLock()
+    lockState.known = true
+  } catch { lockState.known = false }
+  const p = prefetchLock()
+  if (ready) await p // at the start nobody waits for it: the lock screen says when it's ready
 }
 
+/** Why nothing was approved: Face ID said no, or it was never asked. */
+const stepupWhy = e => e?.message === 'not ready' ? (reach.down ? S.stepupNoHub : S.stepupNotReady) : S.stepupFailed
 /** Face ID → a fresh assertion. Resolves when the server accepted it. */
 function stepUp() {
   const o = fresh(lockState.opts)
@@ -4464,34 +5294,61 @@ const PASSKEY_KEY = 'hub-passkey'
 function rememberPasskey(id) { if (typeof id === 'string') try { localStorage.setItem(PASSKEY_KEY, id) } catch {} }
 function thisPasskey() { try { return localStorage.getItem(PASSKEY_KEY) } catch { return null } }
 
+function readyLock() {
+  if (fresh(lockState.opts) && !ending) return
+  $('lock-unlock').disabled = true
+  Promise.resolve(ending).then(prefetchLock).finally(() => { $('lock-unlock').disabled = false })
+}
 function showLock() {
   lockState.enabled = true
   if (!lockState.unlocked && !$('lock-screen').hidden) return
   lockState.unlocked = false
   es?.close()
   // The button waits for a fresh challenge, so the tap can go straight to Face ID.
-  if (!fresh(lockState.opts)) { $('lock-unlock').disabled = true; prefetchLock().finally(() => { $('lock-unlock').disabled = false }) }
+  readyLock()
   $('lock-title').textContent = `${$('app').dataset.name} · ${S.locked}`
   $('lock-unlock').textContent = S.unlock
   $('lock-error').textContent = ''
   $('lock-screen').hidden = false
+  // Behind it nothing can be reached: no typing, no Tab, no sending.
+  document.activeElement?.blur?.()
+  for (const el of document.body.children) if (el !== $('lock-screen') && !el.inert) { el.inert = true; behindLock.push(el) }
 }
+const behindLock = []
+function liftLock() {
+  $('lock-screen').hidden = true
+  for (const el of behindLock.splice(0)) el.inert = false
+}
+// Away longer than the lock allows: the hub's session ends too, so a reload asks for Face ID as well.
+// Windows of one browser share a session, so the last one seen counts.
+const SEEN_KEY = 'hub-seen'
+const seen = () => { try { localStorage.setItem(SEEN_KEY, Date.now()) } catch {} }
+const seenAt = () => { try { return Math.max(lockState.hiddenAt, Number(localStorage.getItem(SEEN_KEY)) || 0) } catch { return lockState.hiddenAt } }
+const awayTooLong = () => lockState.enabled && lockState.unlocked && Date.now() - seenAt() > lockState.idleMin * 60_000
+let ending = null
+function lockAway() {
+  // Before the next unlock starts, so this can't end that one instead.
+  ending = Promise.race([api('api/auth/lock', { method: 'POST', body: '{}', timeout: 4000, keepalive: true }).catch(() => {}), new Promise(r => setTimeout(r, 4000))]).finally(() => { ending = null })
+  showLock()
+}
+setInterval(() => { if (document.hidden) { if (awayTooLong()) lockAway() } else seen() }, 20_000)
 /** Resolves once unlocked: right away when the lock is off. */
 const unlocked = () => lockState.unlocked ? Promise.resolve() : new Promise(r => lockState.waiters.push(r))
 $('lock-unlock').onclick = () => {
   $('lock-error').textContent = ''
   stepUp().then(() => {
     lockState.unlocked = true
-    $('lock-screen').hidden = true
+    seen()
+    liftLock()
     reloadMedia()
     const w = lockState.waiters.splice(0)
     if (w.length) w.forEach(r => r())
     else { lastResume = 0; resume(); loadConfig() }
-  }, () => { $('lock-error').textContent = S.unlockFailed })
+  }, e => { $('lock-error').textContent = reach.down ? `${S.hubDown} ${S.hubDownWhy[reach.down]}` : e?.message === 'not ready' ? S.unlockAgain : S.unlockFailed })
 }
 
-async function lockNow() {
-  await api('api/auth/lock', { method: 'POST', body: '{}' }).catch(() => {})
+async function lockNow(all = false) {
+  try { await api('api/auth/lock', { method: 'POST', body: JSON.stringify({ all }) }) } catch { if (all) return toast(S.lockAllFailed, 5000) } // this one locks either way; the others need the hub
   showLock()
 }
 /** Registers a passkey: the first one turns the lock on. Call it straight from a tap. */
@@ -4577,14 +5434,15 @@ function renamePasskey(p, value) {
   keyAction('api/auth/passkeys/rename', { id: p.id, name }, () => toast(S.passkeyRenamed))
 }
 function removePasskey(p, mine) {
-  keyAction('api/auth/passkeys/remove', { id: p.id }, () => {
+  keyAction('api/auth/passkeys/remove', { id: p.id }, r => {
+    if (r?.locked) { settingsSheet.hide(); showLock() } // it was the one this app was unlocked with
     if (mine) try { localStorage.removeItem(PASSKEY_KEY) } catch {}
     toast(S.passkeyRemoved(mine), 8000)
   })
 }
 
 /** This app's version: web/sw.js caches it as `shell-<APP_VERSION>`. Bump both together. */
-const APP_VERSION = 'v143'
+const APP_VERSION = 'v162'
 
 // ---------- the app's icon: the mark made from the agent's name, and a seed for another one ----------
 // Seed 0 is the name's own; Settings shows nine at a time to pick from. The hub draws every
@@ -4616,11 +5474,12 @@ function takenTurns() {
 }
 const iconLine = seed => seed === ORIGINAL_SEED ? S.iconOriginal : seed ? S.iconSeedLine(seed) : S.iconFromName
 function appearanceRows() {
-  const name = $('app').dataset.name
+  const name = $('app').dataset.name, names = namesOn()
   const cur = h('img', { class: 'icon-now', src: markDataUrl(name, iconPick.seed), alt: '', width: 32, height: 32 })
   const rows = [setRow(S.appIcon, h('span', { class: 'icon-pick-now' }, cur,
     h('button', { type: 'button', class: 'set-btn plain', 'aria-expanded': String(iconPick.open), onclick: () => { iconPick.open = !iconPick.open; iconPick.from = 0; renderSettings() } }, iconPick.open ? S.done : S.change)),
-    iconLine(iconPick.seed))]
+    iconLine(iconPick.seed)),
+  setRow(S.namesInList, h('button', { type: 'button', class: `set-btn${names ? ' plain' : ''}`, 'aria-pressed': String(names), onclick: () => { store.set('topic-names', !names); paintNames(); topicPin.stale = true; updatePin(); renderSettings() } }, names ? S.turnOff : S.turnOn), S.namesInListHow)]
   if (!iconPick.open) return rows
   const seeds = Array.from({ length: 9 }, (_, i) => iconPick.from + i)
   const taken = takenTurns()
@@ -4644,10 +5503,13 @@ function appearanceRows() {
 const shortDate = ts => ts ? dayFmt.format(new Date(ts)) : ''
 async function notifyStatus() {
   if (isIOS && !standalone) return 'install'
-  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) return 'unsupported'
+  if (!canPush()) return 'unsupported'
   if (Notification.permission === 'denied') return 'denied'
   const sub = await pushSubscription().catch(() => null)
-  return sub && Notification.permission === 'granted' ? 'on' : 'off'
+  if (!sub || Notification.permission !== 'granted') return 'off'
+  // On means the hub sends here, so the hub says so, not the browser.
+  try { return (await api('api/push/status', { method: 'POST', body: JSON.stringify({ endpoint: sub.endpoint }) })).registered ? 'on' : 'off' }
+  catch (e) { return e?.status === 404 ? 'on' : 'unknown' } // 404: a hub from before this check
 }
 const setRow = (label, value, sub) => h('div', { class: 'set-row' },
   h('span', { class: 'set-label' }, label, sub ? h('span', { class: 'set-sub' }, sub) : null),
@@ -4681,7 +5543,7 @@ function bebopRows() {
   if (!b) return []
   const stale = b.running && b.commit && b.running !== b.commit
   const day = b.date ? shortDate(Date.parse(b.date + 'T12:00:00')) : null
-  return [setRow(S.version, b.commit ?? '–', [day, S.bebopLine(b)].filter(Boolean).join(' · ')),
+  return [setRow(S.hubVersion, b.commit ?? '–', [day, S.bebopLine(b)].filter(Boolean).join(' · ')),
     ...(stale ? [setRow(S.restartHub, b.running)] : [])]
 }
 async function renderSettings() {
@@ -4691,9 +5553,11 @@ async function renderSettings() {
   ])
   const lockRows = [setRow(S.faceIdLock,
     !window.PublicKeyCredential ? S.lockUnsupported
+      : lockState.known === false ? S.notifyStatus('unknown')
       : lockState.enabled ? h('button', { type: 'button', class: 'set-btn plain', onclick: () => { settingsSheet.hide(); lockNow() } }, S.lockNow)
       : h('button', { type: 'button', class: 'set-btn', onclick: () => registerPasskey() }, S.turnOn),
-    S.lockStatus(lockState.enabled, lockState.idleMin))]
+    lockState.known === false ? null : S.lockStatus(lockState.enabled, lockState.idleMin))]
+  if (lockState.enabled && lockState.known !== false) lockRows.push(setRow(S.lockAll, h('button', { type: 'button', class: 'set-btn plain', onclick: () => { settingsSheet.hide(); lockNow(true) } }, S.lockAllDo), S.lockAllHow))
   const keys = lockState.enabled ? lockState.passkeys ?? [] : []
   for (const p of keys) lockRows.push(...passkeyRows(p, keys.length))
   if (lockState.enabled && window.PublicKeyCredential) {
@@ -4704,18 +5568,21 @@ async function renderSettings() {
     if (ready) lockRows.push(setRow(S.addPhoneLabel, h('button', { type: 'button', class: 'set-btn plain', onclick: () => registerPasskey(S.passkeyAdded, 'cross-platform') }, S.addPhone), S.addPhoneHint))
   }
   const notifyRows = [setRow(S.notifications,
-    ns === 'off' ? h('button', { type: 'button', class: 'set-btn', onclick: async () => { await turnOnNotifications(); renderSettings() } }, S.turnOn) : S.notifyStatus(ns))]
+    ns === 'off' ? h('button', { type: 'button', class: 'set-btn', onclick: async () => { await turnOnNotifications(); renderSettings() } }, S.turnOn)
+      : ns === 'on' ? h('button', { type: 'button', class: 'set-btn plain', onclick: testNotification }, S.sendTest) : S.notifyStatus(ns),
+    ns === 'on' ? S.notifyStatus(ns) : null)]
   const comp = companionRows(), name = companionInfo?.name ?? ''
   $('settings-body').replaceChildren(
+    // What you change first; what you look up after.
+    section(S.secNotifications, notifyRows, ns === 'install' ? S.installHint : ns === 'denied' ? S.deniedHint : null),
+    section(S.secSecurity, lockRows, lockState.enabled ? S.lockOffHint : S.lockHint),
+    section(S.secAppearance, appearanceRows(), S.iconHint),
     comp.length ? section(S.secCompanion, comp, S.companionHow(name)) : '',
     companionInfo?.bebop ? section(S.bebop, bebopRows(), S.updateHow(name)) : '',
-    section(S.secSecurity, lockRows, lockState.enabled ? S.lockOffHint : S.lockHint),
-    section(S.secNotifications, notifyRows, ns === 'install' ? S.installHint : null),
-    section(S.secAppearance, appearanceRows(), S.iconHint),
     section(S.secAbout, [
       // The app's own version (it must match web/sw.js's cache name); an update waiting says so.
       setRow(S.version, waitingWorker ? h('span', { class: 'icon-pick-now' }, version,
-        h('button', { type: 'button', class: 'set-btn plain', onclick: () => { saveDraft(); waitingWorker?.postMessage({ type: 'SKIP_WAITING' }) } }, S.reload)) : version,
+        h('button', { type: 'button', class: 'set-btn plain', onclick: () => { saveDraft(); if (waitingWorker) takeOver(waitingWorker) } }, S.reload)) : version,
         waitingWorker ? S.updateWaiting : null),
       setRow(S.signedIn, state.login ?? '–'),
       setRow(S.hubAddress, location.host),
@@ -4740,30 +5607,58 @@ function toast(text, ms = 2500, action) {
   const t = $('toast')
   t.replaceChildren(h('span', {}, text), ...(action ? [h('button', { type: 'button', onclick: action.run }, action.label)] : []))
   t.hidden = false
+  const c = $('composer').getBoundingClientRect() // over the composer, however tall: its files and its line stay readable
+  t.style.bottom = c.height && c.top > innerHeight / 3 ? `${Math.round(innerHeight - c.top + 10)}px` : ''
   clearTimeout(toastTimer)
   if (ms) toastTimer = setTimeout(() => { t.hidden = true }, ms)
 }
 
 // ---------- service worker + update flow ----------
 let waitingWorker = null
-const holds = () => rec.active || !!input.value.trim() || state.composing || state.viewerOpen || uploading() || openSheets.length > 0 || search.open || panes.open
+// What a reload would throw away: a recording, a file or dictation not sent yet, an open tool. An
+// update waits for these even in the background; the rest (a draft, a sheet) comes back or can go.
+const busyHere = () => rec.active || state.atts.length > 0 || panes.atts.length > 0 || !!state.dict || !!paneDict.d || parked.size > 0 || parkedPanes.size > 0 || !!panel.tool
+const holds = () => busyHere() || !!input.value.trim() || state.composing || state.viewerOpen || uploading() || openSheets.length > 0 || search.open || panes.open || needs.open
 function applyPendingUpdate() {
-  if (!waitingWorker || (holds() && !document.hidden)) return
-  waitingWorker.postMessage({ type: 'SKIP_WAITING' })
+  if (!waitingWorker || busyHere() || (holds() && !document.hidden)) return
+  takeOver(waitingWorker)
   waitingWorker = null
+}
+/** Asks the new version to take over; the page reloads when it does. A browser sometimes leaves it
+    waiting though it was asked, so it's asked again, and at last the page reloads by itself: the
+    start fetches the new files either way. Once in ten minutes at most, so it can't go round. */
+function takeOver(w) {
+  let tries = 0
+  const ask = () => {
+    if (w.state !== 'installed') return
+    if (tries++ < 3) { w.postMessage({ type: 'SKIP_WAITING' }); return void setTimeout(ask, 1500) }
+    if (Date.now() - Number(sessionStorage.getItem('forced-update') ?? 0) < 600_000) return
+    if (busyHere() || (holds() && !document.hidden)) { waitingWorker = w; return }
+    sessionStorage.setItem('forced-update', Date.now())
+    saveDraft(); savePaneDraft(); location.reload()
+  }
+  ask()
 }
 function offerUpdate(w) {
   waitingWorker = w
   if (!holds()) return applyPendingUpdate()
-  toast(S.updateReady, 0, { label: S.reload, run: () => { $('toast').hidden = true; saveDraft(); w.postMessage({ type: 'SKIP_WAITING' }) } })
+  toast(S.updateReady, 0, { label: S.reload, run: () => { $('toast').hidden = true; saveDraft(); takeOver(w) } })
 }
 if ('serviceWorker' in navigator) {
   addEventListener('load', async () => {
     const hadController = !!navigator.serviceWorker.controller
-    navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController) { saveDraft(); location.reload() } })
+    // Another window can start the update: this one still finishes what it's doing first.
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController) return
+      const go = () => { saveDraft(); savePaneDraft(); location.reload() }
+      if (!busyHere()) return go()
+      toast(S.updateReady, 0, { label: S.reload, run: go })
+      const t = setInterval(() => { if (!busyHere()) { clearInterval(t); go() } }, 5000)
+    })
     navigator.serviceWorker.addEventListener('message', e => {
       if (e.data?.type === 'open') openTarget(e.data.thread ?? null, e.data.id)
-      if (e.data?.type === 'open-pane' && panes.on) openPanes(e.data.pane)
+      if (e.data?.type === 'open-needs') openNeeds(e.data.id)
+    if (e.data?.type === 'open-pane' && panes.on) { uncover(); openPanes(e.data.pane) }
     })
     try {
       const reg = await navigator.serviceWorker.register('sw.js')
@@ -4776,7 +5671,60 @@ if ('serviceWorker' in navigator) {
   })
 }
 
+/** Shows the conversation: whatever covers it (a sheet, search, a picture, the phone's sessions, a
+    full-screen tool) closes. */
+function uncover() {
+  if (state.viewerOpen) closeViewer()
+  for (const s of [...openSheets].reverse()) s.hide()
+  if (search.open) closeSearch()
+  if (panel.tool && !wide.matches) closeTool()
+  needs.hide()
+}
+// ---------- Needs you ----------
+const topicOfNeed = x => x.type === 'card' ? (x.message.thread ? topicProjectOf(x.message.thread) : null) : x.project ? { key: projectKey(x.project), name: S.projectName(x.project) } : null
+const needs = createNeeds({
+  h, S, store, el: $('needs'),
+  age: t => agoText(Date.now() - t),
+  card: m => m.kind === 'approval' ? renderApproval(m) : renderQuestion(m),
+  icon: x => { const p = topicOfNeed(x); return p ? projectIcon(projectIconFor(p.key, p.name), 'needs-icon') : h('img', { class: 'needs-icon self-mark', src: 'icons/mark.svg', alt: '' }) },
+  cardTitle,
+  // What a session asks, from its screen; its answer is given there, where all of it shows.
+  question: async id => {
+    const d = dialogOf((await api(`api/panes/${encodeURIComponent(id)}/screen?ansi=1&lines=150`)).ansi)
+    return cardable(d) ? { prompt: d.prompt, about: [d.title, ...d.context].filter(l => l != null).join('\n').trim() } : null
+  },
+  openCard: m => openTarget(m.thread ?? null, m.id),
+  openSession: id => openPanes(id),
+  dismiss: m => dismissCard(m),
+  // Topics the agent marked as the user's move, without a question to answer here.
+  topics: () => { const asked = new Set(needs.items.map(x => x.message?.thread)); return needsTopics().filter(t => !asked.has(t.id)).map(t => topicItem(t, null, switchThread, false)) },
+  onChange: () => { updateWaiting(); renderThreads(); applyPendingUpdate() },
+})
+function openNeeds(id = null) {
+  uncover()
+  if (panes.open) closePanes()
+  closeSuggest(); input.blur()
+  needs.show(id && `card:${id}`)
+  if (id) void loadNeeds() // the list may be from before the notification
+  if (wide.matches) $('needs-title').focus()
+}
+$('needs-back').onclick = () => needs.hide()
+$('needs-back').setAttribute('aria-label', S.needsBack)
+let needsFromHub = null // null: not asked yet; false: an older hub, without a list
+async function loadNeeds() {
+  try { const { items } = await api('api/needs'); needsFromHub = true; needs.set(items) }
+  catch (e) { if (e?.status === 404) { needsFromHub = false; guessNeeds() } } // anything else: the last list stands
+}
+// An older hub has no list: what's loaded here will do.
+let guessing = false
+function guessNeeds() {
+  if (needsFromHub !== false || guessing) return
+  guessing = true
+  try { needs.set(localNeeds([...state.msgs.values()].filter(openCard), panes.list)) } finally { guessing = false }
+}
 async function openTarget(thread, id) {
+  uncover()
+  if (panes.open && !wide.matches) closePanes()
   if (thread !== state.thread || state.blank || (panes.open && wide.matches)) await switchThread(thread)
   if (id) jumpTo(Number(id))
 }
@@ -4919,10 +5867,20 @@ function showTool(tool, r, at) {
   $('tool').hidden = false
   $('app').classList.add('tool-on')
   loadColumns()
+  fitTool()
   syncToolModal()
   renderToolHead()
   renderThreads()
 }
+// The conversation keeps its room (CONVO_MIN) beside a tool: the project's column folds first, then
+// the tool gets narrower than its usual width (never saved: that's still the user's own).
+function fitTool() {
+  if (!panel.tool || !wide.matches) return
+  const room = () => innerWidth - $('side').getBoundingClientRect().width - ($('home').hidden ? 0 : $('home').getBoundingClientRect().width) - $('tool').getBoundingClientRect().width
+  if (room() < CONVO_MIN && state.home) closeHome()
+  if (room() < CONVO_MIN) setColumn(COLUMNS[2], $('tool').getBoundingClientRect().width, false)
+}
+addEventListener('resize', () => fitTool())
 function closeTool() {
   if (!panel.tool) return
   Object.assign(panel, { tool: null, thread: null, project: null, page: null, from: null, instance: null, origin: null, frame: null, ready: false, status: null, link: null })
@@ -5099,23 +6057,26 @@ async function sendToolPost(tool, thread, instance, p, files, text) {
 async function boot() {
   const u = new URL(location.href)
   state.thread = u.searchParams.get('thread') || null
-  await loadLock()
+  await loadLock({ ready: false })
   if (lockState.enabled && !lockState.unlocked) { showLock(); await unlocked() }
   restoreDraft()
   renderAtts()
+  const first = places.has(placeKey()) ? null : askLatest(); first?.catch(() => {}) // beside the topics, not after them
   await loadThreads()
   renderThreads()
   loadLists()
   loadPresence()
   loadConfig(u.searchParams.get('pane'))
-  await loadLatest().catch(() => { renderAll() })
+  state.booted = true
+  if (first) { startNewLine(); await loadLatest(first).catch(() => {}) } else await openPlace().catch(() => {})
   if (wide.matches && u.searchParams.get('project')) openHome({ kind: 'project', key: u.searchParams.get('project') })
-  if (wide.matches && u.searchParams.get('view') === 'needs') openHome({ kind: 'needs' })
+  if (u.searchParams.has('needs')) { const id = u.searchParams.get('needs'); u.searchParams.delete('needs'); history.replaceState(null, '', u.href); openNeeds(id) }
   if (wide.matches && u.searchParams.get('view') === 'sessions') openHome({ kind: 'sessions' })
   const target = /^#m(\d+)$/.exec(location.hash)
   if (target) jumpTo(Number(target[1]))
   connect()
   flushOutbox()
+  void keepPush()
 }
 boot()
 

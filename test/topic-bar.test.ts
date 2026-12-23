@@ -50,7 +50,7 @@ test('the name button opens the project list as before, with Needs you and All t
   const app = await web('app.js'), css = await web('style.css'), html = await web('index.html')
   const sheet = body(app, 'function renderSheet(')
   expect(sheet).toContain("projectRow(p, () => showSheet({ kind: 'project', key: p.key }), false)")
-  expect(sheet).toContain("showSheet({ kind: 'needs' })")
+  expect(sheet).toContain("class: 'needs-chip', onclick: () => openNeeds()")
   expect(sheet).toContain("showSheet({ kind: 'all' })")
   expect(sheet).toContain('allTopicsNodes(pickTopic)')
   expect(html).not.toContain('title-needs') // no badge on the name button
@@ -165,8 +165,8 @@ test('wide windows, a column open: the ‹ starts the column\'s header, not the 
   expect(app).toContain("const colBack = h('button', { type: 'button', class: 'tb-back col-back', 'aria-label': S.allMessages, title: S.allMessages, onclick: () => switchThread(null) }")
   const nodes = body(app, 'function homeNodes(')
   expect(nodes).toContain('const back = column ? colBack : null') // only beside the conversation; the phone's sheet has its own back
-  // First in every column's header: a project's and Needs you, and Sessions.
-  expect(nodes).toContain("h('div', { class: 'home-head' }, back, view.kind === 'needs'")
+  // First in every column's header: a project's, and Sessions.
+  expect(nodes).toContain("h('div', { class: 'home-head' }, back, projectIcon(")
   expect(nodes).toContain("h('div', { class: 'home-head' }, back, h('h2', {}, S.sessions)")
   // The conversation's header has none while a column is open; it comes back when the column closes.
   expect(body(app, 'function renderTopicBar(')).toContain('state.home ? null : wideBack')

@@ -9,14 +9,15 @@ const web = (f: string) => readFileSync(join(import.meta.dir, '..', 'web', f), '
 test('reach: a failed request says why; an answer clears it and loads what was missing', () => {
   const app = web('app.js')
   const api = app.slice(app.indexOf('async function api('), app.indexOf('// ---------- reaching the hub'))
-  expect(api).toContain("setReach(navigator.onLine === false ? 'offline' : 'network')") // fetch threw: never reached the hub
-  expect(api).toContain("res.status >= 502 && res.status <= 504 ? 'hub' : null")     // the proxy answered for a hub that's down
+  expect(api).toContain("setReach(navigator.onLine === false ? 'offline' : e?.name === 'TimeoutError' ? 'hub' : 'network')") // fetch threw: never reached the hub
+  expect(api).toContain("res.status >= 502 && res.status <= 504 && !e.body?.code ? 'hub' : null") // the proxy answered for a hub that's down; the hub's own errors about a session have a code
   expect(api).toContain("e?.name !== 'AbortError'")                                   // a cancelled request is not an outage
   const reach = app.slice(app.indexOf('// ---------- reaching the hub'), app.indexOf('const qs ='))
   expect(reach).toContain('if (was && !why) recoverHub()')
-  expect(reach).toContain('if (!state.historyLoaded) loadLatest()')
+  expect(reach).toContain('catchUp()')
+  expect(app.slice(app.indexOf('async function fillGap('))).toStartWith('async function fillGap() {\n  if (!state.historyLoaded) { if (loadingView !== state.load) await loadLatest() }')
   // The empty list says the hub is out of reach, not that there's nothing.
-  const empty = app.slice(app.indexOf('function paintEmpty('), app.indexOf('function paintEmpty(') + 600)
+  const empty = app.slice(app.indexOf('function paintEmpty('), app.indexOf('function paintEmpty(') + 1200)
   expect(empty).toContain('reach.down && !state.historyLoaded')
   // The live stream reopening counts as the hub answering.
   expect(app).toContain("setConn('on', S.connected); setReach(null)")

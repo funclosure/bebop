@@ -71,3 +71,28 @@ export function videoSize(path: string, mime: string): Size | null {
   try { fd = openSync(path, 'r') } catch { return null }
   try { return mp4Size(fd) } catch { return null } finally { closeSync(fd) }
 }
+
+// ---------- types of files people send ----------
+const TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/
+/** A sender's type as one plain `type/subtype` in lowercase (with its charset, if it named one), null when it isn't that. */
+export function cleanType(raw: string | null | undefined): string | null {
+  const [type, ...params] = String(raw ?? '').split(';').map(s => s.trim().toLowerCase())
+  if (!TYPE.test(type)) return null
+  const charset = params.find(p => /^charset="?[a-z0-9_-]{1,40}"?$/.test(p))
+  return charset ? `${type}; ${charset}` : type
+}
+
+/** Types a browser only ever shows or plays, and never runs. SVG and other XML aren't among them. */
+const PASSIVE = /^(image\/(?!.*(svg|xml))[^;]+|(audio|video)\/(?!.*xml)[^;]+|application\/pdf|text\/plain(;.*)?)$/
+/**
+ * How a sent file goes to the browser, which would run a page or a script from here as the app itself.
+ * Everything but the PASSIVE types is sandboxed: a page shows, its scripts don't run and it isn't
+ * this origin. (A PDF isn't, since Chrome shows none in a sandbox; it can't touch the app either way.)
+ * A script is plain text, so the app's own page can't be made to load it. Types stored before
+ * cleanType are cleaned here.
+ */
+export function servedAs(mime: string): { type: string; sandbox: boolean } {
+  const type = cleanType(mime) ?? 'application/octet-stream'
+  if (/(java|ecma|j|live)script/.test(type)) return { type: 'text/plain; charset=utf-8', sandbox: false }
+  return { type, sandbox: !PASSIVE.test(type) }
+}

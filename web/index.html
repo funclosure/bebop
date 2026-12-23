@@ -16,6 +16,7 @@
   <link rel="icon" href="icons/favicon-64.png" sizes="64x64" type="image/png">
   <link rel="apple-touch-icon" href="icons/apple-touch-icon-180.png">
   <link rel="stylesheet" href="style.css">
+  <!-- No modulepreload: WebKit gave a page that reloaded for an update the old modules with the new app.js. -->
   <script type="module" src="app.js"></script>
 </head>
 <body>
@@ -62,7 +63,9 @@
     <div class="hub-down agent-ask" id="agent-ask" role="status" hidden></div>
     <div class="agent-off" id="agent-off" role="status" hidden></div>
 
-    <main class="list" id="list" aria-live="polite">
+    <div class="results-bar" id="results-bar" hidden></div>
+    <div class="say" id="say" aria-live="polite"></div>
+    <main class="list" id="list">
       <div class="older" id="older"></div>
       <div class="messages" id="messages"></div>
       <div class="empty" id="empty" hidden></div>
@@ -99,6 +102,8 @@
     <div class="drop-zone" id="drop-zone" hidden><span id="drop-zone-label"></span></div>
     <footer class="composer" id="composer">
       <ul class="suggest" id="suggest" role="listbox" hidden></ul>
+      <!-- In All: which topic a message goes to. -->
+      <button class="to-chip" id="to-chip" type="button" aria-haspopup="dialog" hidden></button>
       <div class="reply-strip" id="reply-strip" hidden>
         <div class="reply-text" id="reply-text"></div>
         <button class="icon-btn small" id="reply-cancel" type="button" aria-label="Cancel reply">✕</button>
@@ -150,6 +155,10 @@
       </div>
       <div class="search-scope" id="search-types"></div>
       <div class="search-body" id="search-body">
+        <div class="search-days" id="search-days" hidden></div>
+        <h3 class="search-group" id="search-places-title" hidden></h3>
+        <ul class="search-places" id="search-places" hidden></ul>
+        <h3 class="search-group" id="search-messages-title" hidden></h3>
         <div class="search-status" id="search-status"></div>
         <ul class="search-results" id="search-results"></ul>
         <button class="pill-btn search-more" id="search-more" type="button" hidden></button>
@@ -158,6 +167,13 @@
 
     <!-- Panes: agent sessions in the terminal multiplexer. A full view like search: the list,
          or one pane's screen with a key bar and a prompt line that follow the keyboard. -->
+    <section class="search-view needs-view" id="needs" role="dialog" aria-labelledby="needs-title" hidden>
+      <div class="panes-top">
+        <button class="icon-btn" id="needs-back" type="button"><svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="m14.5 5-7 7 7 7" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg></button>
+        <div class="panes-heading"><h2 id="needs-title" tabindex="-1"></h2><div class="sheet-sub" id="needs-sub"></div></div>
+      </div>
+      <div class="search-body"></div>
+    </section>
     <section class="search-view panes-view" id="panes" role="dialog" aria-labelledby="panes-title" hidden>
       <div class="panes-top">
         <!-- The title only names the session: "Switch session" under it opens the picker. -->
@@ -179,7 +195,9 @@
       <div class="pane-screen" id="pane-screen" hidden>
         <!-- The fleet at a glance; tap to switch to another session (or swipe the header). -->
         <button class="pane-fleet" id="pane-fleet" type="button" aria-haspopup="dialog"></button>
-        <div class="pane-text" id="pane-text" tabindex="0" role="log">
+        <div class="pane-away" id="pane-away" role="status" hidden></div>
+        <div class="pane-away ended" id="pane-ended" role="status" hidden></div>
+        <div class="pane-text" id="pane-text" tabindex="0">
           <!-- Earlier turns, from the session's transcript (a session shows one screen at a time). -->
           <div class="pane-hist" id="pane-hist" hidden><button class="pane-hist-more" id="pane-hist-more" type="button"></button><div class="pane-hist-items" id="pane-hist-items"></div></div>
           <!-- Messages sent while it works, waiting their turn (Claude Code's queue, from the transcript). -->
@@ -189,6 +207,7 @@
           <!-- While it works: Claude Code's working line, until the transcript has the turn. Tap: the screen. -->
           <button class="pane-working" id="pane-working" type="button" hidden></button>
         </div>
+        <div class="floating"><button class="pill" id="pane-new" type="button" hidden></button></div>
         <!-- A question or permission dialog on the screen, as a card (web/dialog.js). -->
         <div class="pane-dialog" id="pane-dialog" hidden></div>
         <!-- One of the hub's own shells: a confirm card for a risky command, and the shell's bar. -->

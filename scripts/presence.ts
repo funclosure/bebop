@@ -13,7 +13,9 @@
  *   PreToolUse       → working, with a short label for tool_name
  *   Stop             → idle
  * The hub's own tools (mcp__hub__*) leave the state alone.
- *   SessionStart     → the session's model, for Settings → Companion (no state change)
+ *   SessionStart     → the session's model, for Settings → Companion
+ * SessionStart (startup, resume) and SessionEnd also tell the hub that messages handed over but
+ * not read yet have to be offered again.
  *
  * Env: HUB_URL (default http://127.0.0.1:8787), HUB_TOKEN_FILE (default
  * ../data/agent.token next to this script).
@@ -51,11 +53,15 @@ export function fromHookEvent(ev: any): { state: string; detail?: string } | nul
 
 async function main() {
   const args = process.argv.slice(2)
-  let body: { state: string; detail?: string } | null, path = '/agent/presence', extra: any = null
+  let body: { state: string; detail?: string } | null, path = '/agent/presence', extra: any = null, session = '', edge = ''
   if (args[0] === '--hook') {
     let ev: any = null
     try { ev = JSON.parse(await Bun.stdin.text()) } catch {}
     body = fromHookEvent(ev)
+    if (/^[\w-]{1,80}$/.test(ev?.session_id ?? '')) session = ev.session_id // so the hub knows a new session from the one it handed messages to
+    // A session that starts (also one resumed, under its old id) or ends hasn't read what was handed over just before.
+    if (ev?.hook_event_name === 'SessionEnd') edge = 'end'
+    if (ev?.hook_event_name === 'SessionStart' && /^(startup|resume)$/.test(ev.source ?? '')) { edge = 'start'; body = { state: 'idle' } }
     if (ev?.hook_event_name === 'SessionStart' && ev.model) { path = '/agent/companion'; extra = { model: ev.model } }
   } else {
     body = args[0] ? { state: args[0], ...(args[1] ? { detail: args.slice(1).join(' ') } : {}) } : null
@@ -73,7 +79,7 @@ async function main() {
   try {
     res = await fetch(`${url}${path}`, {
       method: 'POST',
-      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', ...(session ? { 'x-agent-session': session } : {}), ...(edge ? { 'x-agent-edge': edge } : {}) },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(1000),
     })

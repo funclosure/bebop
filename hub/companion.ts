@@ -69,11 +69,12 @@ type Git = (args: string[], timeoutMs?: number) => Promise<{ code: number; out: 
 const spawnGit = (dir: string): Git => async (args, timeoutMs = 15_000) => {
   try {
     const p = Bun.spawn(['git', '-C', dir, ...args], { stdout: 'pipe', stderr: 'ignore', stdin: 'ignore', env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'true' } })
-    const t = setTimeout(() => p.kill(), timeoutMs)
-    const out = await new Response(p.stdout).text()
-    const code = await p.exited
-    clearTimeout(t)
-    return { code, out: out.trim() }
+    let t: ReturnType<typeof setTimeout>
+    const late = new Promise<never>((_, no) => { t = setTimeout(() => { p.kill(); setTimeout(() => { if (p.exitCode == null) p.kill(9) }, 1000).unref(); no(new Error('timeout')) }, timeoutMs) })
+    try {
+      const [out, code] = await Promise.race([late, Promise.all([new Response(p.stdout).text(), p.exited])])
+      return { code, out: out.trim() }
+    } finally { clearTimeout(t!) }
   } catch { return { code: -1, out: '' } }
 }
 

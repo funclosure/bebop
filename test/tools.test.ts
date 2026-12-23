@@ -146,7 +146,10 @@ test('tools: config, instance route, icon, CSP and agent instructions for a loca
     expect(icon.headers.get('content-type')).toBe('image/svg+xml')
     expect(icon.headers.get('content-security-policy')).toStartWith('sandbox')
     const page = await h.user('/')
-    expect(page.headers.get('content-security-policy')).toBe("frame-src 'self' http://localhost:5180; frame-ancestors 'none'")
+    const csp = page.headers.get('content-security-policy')!.split('; ')
+    for (const d of ["default-src 'none'", "script-src 'self'", "connect-src 'self'", "img-src 'self' data: blob:", "base-uri 'none'", "frame-src 'self' http://localhost:5180", "frame-ancestors 'none'"]) expect(csp).toContain(d)
+    // It has no inline script, which the policy would stop.
+    expect(await page.text()).not.toMatch(/<script(?![^>]*\ssrc=)|\son[a-z]+=/i)
     const at = await (await h.agent('/agent/tools')).json()
     expect(at).toEqual([{ id: 'hello', name: 'Hello', origin: 'http://localhost:5180', scope: 'topic', ref: ['note', 'n'], cli: join(root, 'hello', 'bin/hello'),
       instructions: `Answer with \`${join(root, 'hello', 'bin/hello')} reply {hello_id} "…"\`.` }])

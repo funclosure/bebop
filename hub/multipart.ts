@@ -27,8 +27,9 @@ function parseHeaders(raw: string): PartHeaders {
 
 /**
  * Reads `body` and calls `onPart` for each part. Return a Sink to receive the
- * part's bytes, or null to skip it. Throws on malformed input or when the
- * total exceeds `maxBytes`.
+ * part's bytes, or null to skip it. Throws on malformed input, a body that stops
+ * early or when the total exceeds `maxBytes`; `end` is only called for a part that
+ * came in whole, so on a throw the caller closes and removes what it opened.
  */
 export async function streamMultipart(
   body: ReadableStream<Uint8Array>,
@@ -102,8 +103,5 @@ export async function streamMultipart(
   } finally {
     reader.releaseLock()
   }
-  if (state !== 'done') {
-    if (sink) await (sink as Sink).end()
-    throw new Error('multipart body ended early')
-  }
+  if (state !== 'done') throw new Error('multipart body ended early')
 }

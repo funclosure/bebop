@@ -20,7 +20,7 @@ async function harness({ wide = true } = {}) {
   const ctx: Record<string, unknown> = {
     $: (id: string) => id === 'topic-pin' ? el : bar,
     state, wide: { matches: wide },
-    topThread: () => under,
+    topThread: () => under, namesOn: () => false,
     list: { getBoundingClientRect: () => ({ top: 0 }) },
     swapRow: (_host: unknown, key: string) => paints.push(key),
     topicRow: () => [], allRow: () => [], switchThread: () => {}, ICON_CHEVRON_RIGHT: '',
@@ -115,25 +115,44 @@ test('the scroll calls it as moving; a redraw waits only when a topic is waiting
 // follows it. The line the row reads keeps to the messages as if the bubble weren't there.
 async function listHarness(heights: [string | null, number][], { clientHeight = 600 } = {}) {
   const app = await web('app.js')
-  const probe = app.match(/const PIN_PROBE = \d+/)![0]
-  const TOP = 100 // the list's top on screen
-  const contentH = heights.reduce((s, [, hgt]) => s + hgt, 0)
-  const typing = { hidden: true, room: 52, getBoundingClientRect: () => ({ bottom: TOP + contentH - list.scrollTop + typing.room }) }
+  const probe = app.match(/const PIN_PROBE = \d+/)![0] + '\n' + app.match(/const PIN_GROW = \d+/)![0]
+  const view = { top: 100 } // the list's top on screen (a banner over it moves it down)
+  const hs: number[] = [] // each message's height
+  const at = (i: number) => hs.slice(0, i).reduce((a, b) => a + b, 0)
+  let contentH = 0
+  const typing = { hidden: true, room: 52, getBoundingClientRect: () => ({ bottom: view.top + contentH - list.scrollTop + typing.room }) }
   const list = {
-    scrollTop: 0, clientHeight,
+    scrollTop: 0, clientHeight, clientWidth: 390,
     get scrollHeight() { return contentH + (typing.hidden ? 0 : typing.room) },
-    getBoundingClientRect: () => ({ top: TOP }),
+    getBoundingClientRect: () => ({ top: view.top }),
   }
-  let y = 0
-  const nodes = heights.map(([, hgt], i) => { const at = y; y += hgt; return { dataset: { id: String(i + 1) }, getBoundingClientRect: () => ({ top: TOP + at - list.scrollTop, bottom: TOP + at + hgt - list.scrollTop }) } })
-  const messagesEl = { querySelectorAll: () => nodes, getBoundingClientRect: () => ({ bottom: TOP + contentH - list.scrollTop }) }
-  const state = { msgs: new Map(heights.map(([t], i) => [i + 1, { thread: t }])) }
-  const make = new Function('$', 'list', 'messagesEl', 'topicPin', 'state', `${probe}\n${body(app, 'function bubbleShift(')}\n${body(app, 'function topThread(')}\nreturn { bubbleShift, topThread }`)
-  const f = make(() => typing, list, messagesEl, { nodes: null }, state)
+  const nodes: { id: string, dataset: { id: string }, getBoundingClientRect: () => { top: number, bottom: number } }[] = []
+  const state = { msgs: new Map<number, { thread: string | null }>() }
+  const topicPin = { nodes: null as unknown, hold: null }
+  /** A message comes in at the end (the app's MutationObserver lets go of the nodes it read). */
+  const add = (thread: string | null, hgt: number) => {
+    const i = nodes.length, id = i + 1
+    hs.push(hgt); contentH += hgt
+    nodes.push({ id: `m${id}`, dataset: { id: String(id) }, getBoundingClientRect: () => ({ top: view.top + at(i) - list.scrollTop, bottom: view.top + at(i + 1) - list.scrollTop }) })
+    state.msgs.set(id, { thread })
+    topicPin.nodes = null
+  }
+  for (const [t, hgt] of heights) add(t, hgt)
+  const messagesEl = { querySelectorAll: () => nodes, getBoundingClientRect: () => ({ bottom: view.top + contentH - list.scrollTop }), get offsetHeight() { return contentH } }
+  /** Message `n` (from 1) gets taller in place: a picture in it loaded. */
+  const grow = (n: number, px: number) => { hs[n - 1] += px; contentH += px }
+  const screen = { visualViewport: { height: 844 } } // the window: the keyboard makes it shorter
+  const make = new Function('$', 'list', 'messagesEl', 'topicPin', 'state', 'window', 'innerHeight',
+    `const anchor = { atEnd: false }\n${probe}\n${body(app, 'function bubbleShift(')}\n${body(app, 'function topThread(')}\nreturn { bubbleShift, topThread, pin: v => { anchor.atEnd = v } }`)
+  const f = make(() => typing, list, messagesEl, topicPin, state, screen, 844)
   /** The topic under the plain line, 64 px below the list's top: what the row read before. */
-  const plain = () => { const n = nodes.find(n => n.getBoundingClientRect().bottom > TOP + 64); return n ? state.msgs.get(Number(n.dataset.id))!.thread : null }
+  const plain = () => { const n = nodes.find(n => n.getBoundingClientRect().bottom > view.top + 64); return n ? state.msgs.get(Number(n.dataset.id))!.thread : null }
   const end = () => { list.scrollTop = Math.max(0, list.scrollHeight - list.clientHeight) }
-  return { ...f, list, typing, plain, end }
+  /** Something takes `px` of the list's room: from its top (a banner) or its bottom (the composer). */
+  const squeeze = (px: number, from: 'top' | 'bottom') => { if (from === 'top') view.top += px; list.clientHeight -= px }
+  /** The keyboard opens (or, with a negative px, closes): the window and the list get shorter. */
+  const keyboard = (px: number) => { screen.visualViewport.height -= px; squeeze(px, 'bottom') }
+  return { ...f, topicPin, list, typing, plain, end, add, squeeze, keyboard, grow }
 }
 
 test('at the end of All, the typing bubble coming, going and changing length doesn\'t change the topic under the line', async () => {
@@ -169,4 +188,77 @@ test('away from the end, or in a list shorter than the screen, the bubble moves 
   expect(short.list.scrollTop).toBe(0)
   expect(short.bubbleShift()).toBe(0)
   expect(short.topThread()).toBe(short.plain())
+})
+
+// The list following its end also moves when something takes room from it: a banner over it (the
+// agent asking, not connected, the hub out of reach) or the composer growing (a reply strip).
+test('at the end of All, a banner over the list or the composer growing doesn\'t change the topic; a message coming in reads it again', async () => {
+  const h = await listHarness([['bento', 200], ['shuttle', 200], ['shuttle', 150], ['bento', 170], ['shuttle', 160], ['bento', 180]])
+  h.pin(true); h.end()
+  expect(h.topThread()).toBe('shuttle') // read at the very end: 400–550 is a Shuttle message
+  for (const [px, from] of [[55, 'top'], [36, 'top'], [45, 'top'], [36, 'bottom']] as const) {
+    h.squeeze(px, from)
+    expect(h.topThread()).toBe('shuttle') // before the list has followed its end
+    h.end() // it follows
+    expect(h.plain()).toBe('bento') // what the row used to swap to
+    expect(h.topThread()).toBe('shuttle')
+    h.squeeze(-px, from); h.end() // gone again
+    expect(h.topThread()).toBe('shuttle')
+  }
+  // Both banners and the typing bubble at once (an agent that works a long while): 143 px.
+  h.squeeze(36, 'top'); h.squeeze(55, 'top'); h.typing.hidden = false; h.end()
+  expect(h.plain()).toBe('bento')
+  expect(h.topThread()).toBe('shuttle')
+  h.squeeze(-55, 'top'); h.end()
+  expect(h.topThread()).toBe('shuttle')
+  h.squeeze(-36, 'top'); h.typing.hidden = true; h.end()
+  expect(h.topThread()).toBe('shuttle')
+  // The keyboard makes the window shorter: the topic is read again, when it opens and when it closes.
+  h.keyboard(150); h.end()
+  expect(h.topThread()).toBe('bento')
+  h.keyboard(-150); h.end()
+  expect(h.topThread()).toBe('shuttle')
+  // So does a narrower list (the sidebar opened, a split window).
+  h.squeeze(36, 'top'); h.end(); h.list.clientWidth = 360
+  expect(h.topThread()).toBe('bento')
+  h.squeeze(-36, 'top'); h.end()
+  expect(h.topThread()).toBe('bento') // read with the banner up: only the banner went
+  h.list.clientWidth = 390
+  expect(h.topThread()).toBe('shuttle')
+  // A working card is drawn again with each step, a little taller or shorter: the row stays.
+  h.grow(6, 60); h.topicPin.nodes = null; h.end()
+  expect(h.topThread()).toBe('shuttle')
+  h.grow(6, -60); h.end()
+  expect(h.topThread()).toBe('shuttle')
+  // A picture loads in the last message: the messages themselves moved, so the topic is read again.
+  h.grow(6, 120); h.end()
+  expect(h.plain()).toBe('bento')
+  expect(h.topThread()).toBe('bento')
+  h.grow(6, -120); h.end() // (back as it was, for what follows)
+  expect(h.topThread()).toBe('shuttle')
+  // A message comes in: the list follows it and the topic under the line is read again.
+  h.add('bento', 100); h.end()
+  expect(h.plain()).toBe('bento')
+  expect(h.topThread()).toBe('bento')
+  h.squeeze(36, 'bottom'); h.end()
+  expect(h.topThread()).toBe('bento')
+})
+
+test('away from the end the topic is read at the line as before; coming back to the end by hand reads it there', async () => {
+  // 200–480 is a Notes message: the line passes from it into the Shuttle one in the last 80 px.
+  const h = await listHarness([['bento', 200], ['notes', 280], ['shuttle', 70], ['bento', 170], ['shuttle', 160], ['bento', 180]])
+  h.pin(true); h.end()
+  expect(h.topThread()).toBe('shuttle')
+  h.pin(false); h.list.scrollTop -= 400 // the reader scrolls up: no longer following the end
+  expect(h.topThread()).toBe('bento')
+  expect(h.topThread()).toBe(h.plain())
+  h.squeeze(55, 'top') // a banner away from the end: the list keeps its place, the line moves with it
+  expect(h.topThread()).toBe('bento')
+  h.squeeze(-55, 'top')
+  h.pin(true); h.end(); h.list.scrollTop -= 60 // nearly back: following the end again, not at it yet
+  expect(h.topThread()).toBe('notes')
+  h.end()
+  expect(h.topThread()).toBe('shuttle') // read at the end, not kept from 60 px before it
+  h.squeeze(45, 'top'); h.end()
+  expect(h.topThread()).toBe('shuttle')
 })

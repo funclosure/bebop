@@ -112,6 +112,32 @@ test('watcher: a push on the transition into blocked, at most one per pane per g
   expect(pushed).toEqual(['b', 'a', 'b', 'c'])
 })
 
+test('watcher: a second question inside the gap is told when the gap ends, once, and only if it still waits', () => {
+  let clock = 1_000
+  const pushed: [string, number][] = []
+  const w = createPaneWatcher({ provider: null as unknown as PaneProvider, watched: () => false, onChange: () => {}, onBlocked: p => pushed.push([p.id, clock]), pushGapMs: 120_000, now: () => clock })
+  const see = (at: number, a: Pane['status'] | null, b: Pane['status']) => {
+    clock = at
+    w.observe(([['a', a], ['b', b]] as const).filter(x => x[1]).map(([id, status]) => ({ id, title: id, agent: 'claude', status: status!, cwd: null, project: null, focused: false })))
+  }
+  see(1_000, 'idle', 'idle')
+  see(2_000, 'blocked', 'blocked')
+  expect(pushed.splice(0)).toEqual([['a', 2_000], ['b', 2_000]])
+  see(20_000, 'working', 'working')
+  see(40_000, 'blocked', 'blocked')   // both ask again, too soon
+  see(60_000, 'blocked', 'working')   // b is answered before the gap ends
+  see(121_000, 'blocked', 'working')
+  expect(pushed).toEqual([])
+  see(122_000, 'blocked', 'working')
+  see(500_000, 'blocked', 'working')  // told once
+  expect(pushed.splice(0)).toEqual([['a', 122_000]])
+  // The late one starts a gap of its own. A session that is gone is owed nothing.
+  see(510_000, 'idle', 'idle'); see(520_000, 'blocked', 'idle')
+  expect(pushed.splice(0)).toEqual([['a', 520_000]])
+  see(530_000, 'idle', 'idle'); see(540_000, 'blocked', 'idle'); see(550_000, null, 'idle'); see(700_000, 'idle', 'idle')
+  expect(pushed).toEqual([])
+})
+
 test('watcher: each pane carries when its state or title last changed (the app sorts by it)', () => {
   let clock = 5_000
   const w = createPaneWatcher({ provider: null as unknown as PaneProvider, watched: () => false, onChange: () => {}, onBlocked: () => {}, now: () => clock })
@@ -125,6 +151,42 @@ test('watcher: each pane carries when its state or title last changed (the app s
   expect(at()).toEqual({ a: 8_000, b: 9_000 })
   clock = 12_000; w.observe([pane('a', 'working'), pane('b', 'idle', 'b: new task'), pane('c', 'idle')])
   expect(at()).toEqual({ a: 8_000, b: 9_000, c: 12_000 })
+})
+
+test('watcher: callers at the same time share one list; a full one is not shared with less', async () => {
+  let lists = 0
+  const asked: boolean[] = []
+  let release: () => void = () => {}
+  const provider = { async list(opts?: any) { lists++; asked.push(!!opts?.full); await new Promise<void>(r => { release = r }); return [] } } as unknown as PaneProvider
+  const w = createPaneWatcher({ provider, watched: () => false, onChange: () => {}, onBlocked: () => {} })
+  const all = Promise.all([w.refresh(), w.refresh()])
+  await Bun.sleep(0)
+  const full = Promise.all([w.refresh({ full: true }), w.refresh({ full: true })])
+  release(); await all
+  expect(lists).toBe(1)
+  await Bun.sleep(0); release(); await full
+  expect(asked).toEqual([false, true]) // one more for the two that wanted everything
+  // A failed list is not kept: the next caller asks again.
+  const failing = createPaneWatcher({ provider: { async list() { lists++; throw new PaneError('failed', 'down') } } as unknown as PaneProvider, watched: () => false, onChange: () => {}, onBlocked: () => {} })
+  expect(await failing.refresh().catch(e => e.message)).toBe('down')
+  expect(await failing.refresh().catch(e => e.message)).toBe('down')
+  expect(lists).toBe(4)
+})
+
+test('watcher: every 3 s only while the user looks at sessions, 6 s with the app open, 15 s without', async () => {
+  let watched = false, viewing = false, lists = 0
+  const provider = { async list() { lists++; return [] } } as unknown as PaneProvider
+  const w = createPaneWatcher({ provider, watched: () => watched, viewing: () => viewing, onChange: () => {}, onBlocked: () => {}, fastMs: 20, midMs: 80, slowMs: 400 })
+  const during = async () => { w.wake(); lists = 0; await Bun.sleep(390); return lists }
+  try {
+    w.start()
+    const slow = await during(); watched = true
+    const mid = await during(); viewing = true
+    const fast = await during()
+    expect(slow).toBe(1)
+    expect(mid).toBeGreaterThan(2); expect(mid).toBeLessThan(7)
+    expect(fast).toBeGreaterThan(8)
+  } finally { w.stop() }
 })
 
 // ---------- the HTTP side, with a fake provider ----------
@@ -180,6 +242,26 @@ test('panes: list and screen; an unknown pane is 404', async () => {
   expect((await user('/api/panes/w9:p9/screen')).status).toBe(404)
   expect((await act('/api/panes/w9:p9/keys', { keys: ['enter'] })).status).toBe(404)
   expect((await act('/api/panes/w1:p4/keys', { keys: ['enter'] })).status).toBe(404) // a shell, not an agent
+})
+
+test('panes: a screen asked for again and again does not list every session each time; a new pane is found at once; a write asks again', async () => {
+  const f = fakeProvider()
+  let lists = 0
+  const provider: PaneProvider = { ...f.provider, list: async () => { lists++; return f.provider.list() } }
+  const h = startHub({ paneProvider: provider, paneTiming: { fastMs: 600_000, slowMs: 600_000 } })
+  try {
+    await Bun.sleep(30) // the watcher's first poll
+    await (await h.user('/api/panes')).json()
+    const n = lists
+    for (let i = 0; i < 5; i++) expect((await h.user(`/api/panes/${enc('w1:p1')}/screen`)).status).toBe(200)
+    expect(lists).toBe(n)
+    f.state.panes.push({ ...f.state.panes[0], id: 'w1:p9' }) // a session (or a shell) that just opened
+    expect((await h.user(`/api/panes/${enc('w1:p9')}/screen`)).status).toBe(200)
+    expect(lists).toBe(n + 1)
+    const keys = await h.user(`/api/panes/${enc('w1:p1')}/keys`, { method: 'POST', body: JSON.stringify({ keys: ['enter'] }), headers: { 'x-hub-action': '1' } })
+    expect(keys.status).toBe(200)
+    expect(lists).toBe(n + 2)
+  } finally { h.hub.stop() }
 })
 
 test('panes: writes need X-Hub-Action and a JSON content type', async () => {
@@ -267,5 +349,83 @@ esac
     expect(r.status).toBe(200)
     const argv = readFileSync(join(dir, 'argv'), 'utf8')
     expect(argv).toContain('/tmp/fake.sock|agent|send-keys|w1:p1|1|')
+  } finally { h.hub.stop() }
+})
+
+test('panes: an answer reaches only the question it was for; two writes to a session never overlap', async () => {
+  // @ts-ignore: plain JS module shared with the PWA
+  const { parseDialog, questionKey } = await import('../web/dialog.js')
+  const ask = (cmd: string, focus = 1) => ['─'.repeat(60), ' Bash command', '', `   ${cmd}`, '', ' Do you want to proceed?', ` ${focus === 1 ? '❯' : ' '} 1. Yes`, ` ${focus === 2 ? '❯' : ' '} 2. No`, '', ' Esc to cancel'].join('\n')
+  const f = fakeProvider()
+  let screen = ask('ls'), busy = 0, most = 0
+  const provider: PaneProvider = {
+    ...f.provider,
+    screen: async () => screen,
+    keys: async (id, keys) => { most = Math.max(most, ++busy); await Bun.sleep(15); busy--; f.state.calls.push({ op: 'keys', id, arg: keys }) },
+  }
+  const h = startHub({ paneProvider: provider, paneTiming: { fastMs: 600_000, slowMs: 600_000 } })
+  const send = (body: unknown) => h.user(`/api/panes/${enc('w1:p1')}/keys`, { method: 'POST', body: JSON.stringify(body), headers: { 'x-hub-action': '1' } })
+  const sent = () => f.state.calls.filter(c => c.op === 'keys').length
+  const seen = questionKey(parseDialog(ask('ls')))
+  try {
+    expect(seen).not.toBe('')
+    expect((await send({ keys: ['1'], expect: seen })).status).toBe(200)
+    screen = ask('ls', 2) // the focus moved: the same question, but arrows would count from the wrong place
+    expect((await send({ keys: ['1'], expect: seen })).status).toBe(200)
+    expect((await send({ keys: ['down', 'enter'], expect: seen, cursor: 1 })).status).toBe(409)
+    expect(sent()).toBe(2)
+    for (const now of [ask('git push --force'), 'working on it…']) { // another command, or no question at all
+      screen = now
+      const r = await send({ keys: ['1'], expect: seen })
+      expect(r.status).toBe(409)
+      expect((await r.json()).code).toBe('question_changed')
+    }
+    expect(sent()).toBe(2)
+    await Promise.all([send({ keys: ['up'] }), send({ keys: ['down'] }), send({ keys: ['enter'] })]) // the key bar: no question named
+    expect(sent()).toBe(5)
+    expect(most).toBe(1)
+  } finally { h.hub.stop() }
+})
+
+test('panes: while its multiplexer isn\'t answering, a session is there or unreachable (503), never "not found"', async () => {
+  const f = fakeProvider()
+  let down = false, clock = Date.now()
+  const provider: PaneProvider = { ...f.provider, name: 'Kite', list: async () => { if (down) throw new PaneError('timeout', 'slow'); return f.provider.list() } }
+  const h = startHub({ paneProvider: provider, paneTiming: { fastMs: 600_000, slowMs: 600_000, now: () => clock } })
+  const screen = (id = 'w1:p1') => h.user(`/api/panes/${enc(id)}/screen`)
+  const keys = () => h.user(`/api/panes/${enc('w1:p1')}/keys`, { method: 'POST', body: JSON.stringify({ keys: ['1'] }), headers: { 'x-hub-action': '1' } })
+  const list = async () => (await (await h.user('/api/panes')).json()).panes
+  try {
+    expect((await list()).length).toBe(3)
+    down = true; clock += 60_000
+    const kept = await list()
+    expect(kept.map((p: Pane) => [p.id, p.stale])).toEqual([['w1:p1', true], ['w1:p2', true], ['w1:p3', true]])
+    expect((await screen()).status).toBe(200) // the session itself may well answer
+    expect((await keys()).status).not.toBe(404)
+    clock += 11 * 60_000
+    expect(await list()).toEqual([])
+    const r = await screen()
+    expect(r.status).toBe(503)
+    expect(await r.json()).toEqual({ error: 'Kite isn’t answering', code: 'unreachable' })
+    expect((await keys()).status).toBe(504)
+    down = false
+    expect((await screen('w9:p9')).status).toBe(404) // it answers: that one is gone
+    expect((await screen()).status).toBe(200)
+  } finally { h.hub.stop() }
+})
+
+test('panes: the list says which multiplexer isn\'t answering, also when none ever has', async () => {
+  const f = fakeProvider()
+  let down = true
+  const provider: PaneProvider = { ...f.provider, name: 'Kite', list: async () => { if (down) throw new PaneError('failed', '/secret/path: refused'); return f.provider.list() } }
+  const h = startHub({ paneProvider: provider, paneTiming: { fastMs: 600_000, slowMs: 600_000 } })
+  try {
+    const r = await h.user('/api/panes')
+    expect(r.status).toBe(200)
+    expect(await r.json()).toEqual({ panes: [], updated: null, providers: [{ name: 'Kite', ok: false, since: expect.any(Number), next_try: null }] })
+    down = false
+    const b = await (await h.user('/api/panes')).json()
+    expect(b.panes.length).toBe(3)
+    expect(b.providers).toEqual([{ name: 'Kite', ok: true, since: null, next_try: null }])
   } finally { h.hub.stop() }
 })

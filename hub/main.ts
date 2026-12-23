@@ -1,12 +1,14 @@
-import { existsSync } from 'fs'
 import { homedir } from 'os'
 import { join } from 'path'
 import { createHub } from './server'
+import { rexBundledCli, rexCli } from './panes'
 
 const env = process.env
-// Rex's CLI ships inside its app's server bundle; used when present unless HUB_REX_BIN says otherwise ('off' disables).
-const rexDefault = join(homedir(), 'Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex')
-const rexBin = env.HUB_REX_BIN === 'off' ? undefined : env.HUB_REX_BIN || (existsSync(rexDefault) ? rexDefault : undefined)
+// Rex's CLI ships inside its app's server bundle (the newest build there); used when present unless
+// HUB_REX_BIN says otherwise ('off' disables).
+const rexVersions = join(homedir(), 'Library/Application Support/com.superlogical.rex/RexServer/Versions')
+const rexBin = env.HUB_REX_BIN === 'off' ? undefined
+  : env.HUB_REX_BIN || (rexBundledCli(rexVersions) ? rexCli(() => rexBundledCli(rexVersions)) : undefined)
 const hub = createHub({
   dataDir: env.HUB_DATA_DIR ?? join(import.meta.dir, '..', 'data'),
   port: Number(env.HUB_PORT ?? 8787),
@@ -31,6 +33,7 @@ const hub = createHub({
   agentId: env.HUB_AGENT_ID || undefined,
   userName: env.HUB_USER_NAME || undefined,
   usageDir: env.HUB_USAGE_DIR || undefined,
+  backupDir: env.HUB_BACKUP_DIR || undefined,
 })
 console.log(`hub: listening on ${hub.url}`)
 

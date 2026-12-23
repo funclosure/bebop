@@ -1,308 +1,550 @@
-# Bebop: spec (v0)
+# Bebop: spec
 
-A self-hosted messaging hub for a personal always-on agent ("companion"), with a PWA client. It stays engine-agnostic, and keeps **nothing personal in the repo** (no names, ids, tokens or paths; config comes from env or `data/`).
-
-This is the design spec, kept version by version as the hub grew. For setup and usage, start with `README.md`.
+What the hub and its app do and promise today. For setup, settings and daily use, read `README.md`. For what changed when, read `docs/CHANGELOG.md`. Where this text and the code disagree, the code is right: fix the text in the same change.
 
 ## Shape
-```
-PWA (browser, phone)  ──HTTPS via tailscale serve──▶  hub (Bun, bun:sqlite)  ◀──local HTTP + token──  engine adapter
-                      ◀──SSE + Web Push──────────────                                                  (channel/: Claude Code MCP channel)
-```
-- `hub/`: Bun HTTP server. No framework needed (`Bun.serve`). Data in `data/` (gitignored): `hub.sqlite`, `files/`, `vapid.json`, `agent.token`.
-- `web/`: the PWA. Static files served by the hub. **No build step**: plain ES modules + CSS; vendor small libs (e.g. `marked`, `dompurify`) into `web/vendor/` from node_modules at install time, or import them as ESM.
-- `channel/`: a Claude Code channel (MCP stdio server) that connects to the hub as the agent.
-- Port: `HUB_PORT` (default 8787), bind 127.0.0.1 only. Exposed to the phone with `tailscale serve` (done by the operator, not by code).
 
-## Auth
-- **User side** (`/api/*`, `/files/*`, `/`): `tailscale serve` adds `Tailscale-User-Login`. Allow only logins listed in env `HUB_ALLOWED_LOGINS` (comma-separated). If unset, dev mode: allow requests that come straight from localhost *without* that header, and log a warning. Requests with a non-allowed login → 403.
-- **Passkey lock** (`hub/lock.ts`): a second layer, off until the first passkey is registered (the lock button in the header; WebAuthn with user verification, so Face ID / Touch ID). Then `/api/*` (except `/api/auth/*`) and `/files/*` need an unlocked session: an HttpOnly, SameSite=Strict cookie set by a passkey assertion. It locks after 5 min without requests while no event stream is open (the app is closed or in the background), and after 30 days at most. Answering an approval card needs an assertion from the last 2 min (step-up); so does adding another passkey (Settings: Add passkey, then Add this device; two taps because browsers want a tap before each prompt). Settings lists the passkeys; tapping one turns that row into its name field (Save shows once it was edited; Escape or leaving it unchanged puts the row back) and a trash button (asks first), each behind a fresh assertion: `POST /api/auth/passkeys/rename {id, name}` (1–60 chars, control characters and runs of spaces become one space), `POST /api/auth/passkeys/remove {id}` (409 `last_passkey` for the only one, so the app can't turn the lock off). Both need `X-Hub-Action: 1`, a JSON body and a step-up from the last 2 min; 404 `not_found`. Removing a key doesn't end sessions it opened (they lock as usual), and the passkey stays in the device's Passwords app, which the app says. `login/verify` and `register/verify` return the key's `id`; the app keeps it in localStorage (`hub-passkey`) and marks that row "This device". Endpoints: `GET /api/auth/status`, `POST /api/auth/{register,login}/{options,verify}`, `POST /api/auth/lock`. The relying party is the Host header (tailscale serve keeps it). Recovery on the hub machine: `bun scripts/passkeys.ts list|remove <id>|off`.
-- **Agent side** (`/agent/*`): `Authorization: Bearer <data/agent.token>` (generated on first run, 0600). Never accept agent calls on the user auth path, and vice versa. Note: tailscale serve also proxies from localhost, so "is localhost" alone is NOT an agent check.
+```
+PWA (phone, browser) ──HTTPS via tailscale serve──▶ hub (Bun, SQLite) ◀──localhost + bearer token── engine adapter
+                     ◀──SSE + Web Push─────────────                                                 (channel/: Claude Code)
+```
 
-## Data model (SQLite)
-- `messages(id INTEGER PK, ts, sender 'user'|'agent'|'peer'|'clock', source TEXT NULL /*e.g. a peer session name the agent relays from; for a peer's note, its project*/, thread TEXT NULL, kind, body_json, reply_to INTEGER NULL, delivered_at NULL /*user→agent ack*/, edited_at NULL, source_project TEXT NULL /*for an agent row with a source: that session's project, saved when it arrived*/)`
-- kinds and `body_json`:
-  - `text` `{text}` (Markdown) + optional `files:[fileId]`
-  - `progress` `{text, done:bool}`, updated in place by the agent; pings once when done flips to true
-  - `question` `{questions:[{id, prompt, header?, multi?:bool, options:[{label, description?, recommended?:bool, image?:fileId}]}], answered?:{...}}`. The user answers all questions in one submit; "Other" free text is always allowed
-  - `approval` `{prompt, detail?, options?:["Approve","Not yet","Change"], answered?:label}`
-  - `answer` `{to: messageId, answers:{[qid]: string[] | {other:string}}}` (user→agent, from a question or approval card)
-  - `reaction` `{to: messageId, emoji}` (both directions; show reactions on the target message, not as bubbles)
-- `files(id TEXT PK /*random*/, name, mime, size, path, ts)`. Originals stored as-is; no size cap besides `HUB_MAX_UPLOAD_MB` (default 2048).
-  - A file's details in a message, an upload's answer and the agent's stream are `{id, name, mime, size}`, plus `w` and `h` (pixels) for an MP4 / QuickTime video whose size the hub can read from its `moov` (`hub/media.ts`: the first track with a size, turned for a quarter-turn matrix; read once per file and kept in memory, never stored). The app gives such a video its shape before it loads; any other video starts at 16:9 and takes its shape when its size is known.
-  - The message list keeps the reader's place itself (WebKit has no scroll anchoring, so it is off everywhere): at the bottom it stays at the bottom while late media grows; anywhere else it notes the first message showing at the top on each scroll and, when something above it changes height, scrolls by the same amount before the next paint. Scrolling up, even within the last 80 px, lets go of the bottom at once.
-- `push_subs(endpoint PK, json, ts)`
-- `threads`: derived (`SELECT DISTINCT thread`). Also accept an optional agent-provided list with titles: `thread_meta(id PK, title, state, updated)`.
+- One user, one agent (the "companion"), one hub. An adapter connects the agent's engine; the hub knows nothing about it.
+- `hub/`: a `Bun.serve` server on 127.0.0.1 only, port `HUB_PORT` (8787). The operator exposes it with `tailscale serve`.
+- `web/`: the PWA. Plain ES modules and CSS, no build step.
+- `channel/`: the Claude Code adapter, the watcher, the health check and `bebop tell`.
+- `data/` (gitignored, `HUB_DATA_DIR`): the database, files, keys, tools and backups.
+- Settings are environment variables: see `README.md`, Environment.
+- Words: the screen says "topic", the API says "thread". A thread id is a string of at most 200 characters; null is the main chat. "All" shows every thread.
+
+## Auth and lock
+
+**User side** (`/`, `/api/*`, `/files/*`).
+
+- `tailscale serve` adds `Tailscale-User-Login`. Only logins in `HUB_ALLOWED_LOGINS` get in; others get 403.
+- With `HUB_ALLOWED_LOGINS` unset the hub is in dev mode and logs a warning. It then takes only plain requests to localhost: no login header, a localhost `Host`, and no proxy header (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Real-IP`, `CF-Connecting-IP`, `Tailscale-Funnel-Request`).
+- **Own page** (`hub/origin.ts`): every user request that isn't GET or HEAD must come from the app's own page, because a browser adds the owner's login to a request any website makes. It passes with `Sec-Fetch-Site: same-origin`, or an `Origin` equal to the app's (one of `HUB_PUBLIC_ORIGIN`, or `Host` / `X-Forwarded-Host` with `X-Forwarded-Proto`; either scheme when none is named), or no `Origin` at all unless `Sec-Fetch-Site` names another site (curl, scripts). Anything else is 403 `other_site`, logged once per site. That includes `Origin: null` and a tool on another port of the same host. Never send `Referrer-Policy: no-referrer` with the page: it makes browsers send `Origin: null`.
+- **Action header:** routes marked **action** in the table also need `X-Hub-Action: 1`, and a JSON content type where they take a body. The hub answers no CORS preflight, so another site can't send it.
+
+**Agent side** (`/agent/*`): `Authorization: Bearer <data/agent.token>` (made on the first run, mode 0600). **Peers** (`/peer/*`): a project's peer token. Both refuse any request that carries a Tailscale login. "Comes from localhost" is no check, since `tailscale serve` also connects from localhost. No token opens another side's routes.
+
+**Passkey lock** (`hub/lock.ts`), a second layer on the user side:
+
+- Off until the first passkey is registered (WebAuthn with user verification). Then `/files/*` and `/api/*`, except `/api/auth/*`, need an unlocked session: 401 `locked` otherwise. The app's own static files don't.
+- The session is the cookie `hub_session` (HttpOnly, Secure, SameSite=Strict). It ends after 5 minutes without a request while no event stream is open, and after 30 days at most.
+- **Step-up:** an assertion from the last 2 minutes. Needed to answer an approval, add, rename or remove a passkey, and open or share a terminal. Without it: 403 `stepup required` (terminals: `stepup`).
+- A challenge lasts 5 minutes and works once. The relying party is the host name the app is opened on, without the port. So each hub has its own random user handle: two hubs on one host don't replace each other's passkey.
+- Rename: 1–60 characters. Remove: the only passkey is refused (409 `last_passkey`), so the app can't turn the lock off. `bun scripts/passkeys.ts list | remove <id> | off` on the hub machine can. Removing one ends its device's notifications, and those of devices the hub can't tell; a device in use signs up again when the app opens.
+- Removing a passkey ends its sessions and its devices' notifications. The answer says `locked: true` when the asking app was unlocked with it. The passkey itself stays in the device's password manager.
+- When a session ends, every event stream opened with it closes, in every tab. Once a minute the hub also closes streams whose session is gone or that opened before the lock was on.
+
+## Data
+
+SQLite, `data/hub.sqlite` (WAL, waits up to 1 s for a lock). The tables are in `hub/db.ts`, `hub/lock.ts` and `hub/shells.ts`. The main one is `messages`: `id, ts, sender, source, source_project, thread, kind, body (JSON), reply_to, login, client_id (unique), delivered_at, edited_at`. `pane_actions` keeps everything sent to a session.
+
+`sender` is `user`, `agent`, `peer` (a session's note) or `clock` (a timer). A database from before the last two is rebuilt once at start, after a copy to `hub.sqlite.before-notes`; if the counts differ afterwards the hub rolls back and doesn't start.
+
+**Message kinds and bodies**
+
+| Kind | Body |
+|---|---|
+| `text` | `{text, files?, dictation?: {file, refined}, tool?: {id, instance, ref, link?}}`, Markdown |
+| `voice` | `{files: [id], duration, transcript, transcript_cues?: [{at, text}], transcript_status: pending \| done \| timeout \| failed \| off}` |
+| `progress` | `{text, done}`, changed in place |
+| `question` | `{questions: [{id, prompt, header?, multi?, options: [{label, description?, recommended?, image?: fileId}]}], answered?, resolved?}` |
+| `approval` | `{prompt, detail?, options?, answered?, answered_note?, resolved?}`; options default to Approve, Not yet, Change |
+| `answer` | `{to, answers: {<question id>: string[] \| {other: string}}}`; for an approval the id is `approval`; or `{to, dismissed: true}` |
+| `reaction` | `{to, emoji}`; shown on its target, never as a message |
+| `peer` | `{text, files?, session?}` |
+| `timer` | `{text, timer, due, fires, repeat?, key?, late?}`, or a change: `{change, was, by, skipped?}` with the new `due` |
+
+**A message as the API gives it:** `id, ts, sender, source, thread, kind, body, reply_to, reply_preview: {id, sender, kind, text (≤160)}, edited_at, files, reactions`, plus `from_project` on an agent message with a `source`, and `client_id` when it has one.
+
+**Files.** Originals are kept as sent, up to `HUB_MAX_UPLOAD_MB` (2048). A file in a message is `{id, name, mime, size}`, plus `w` and `h` for an MP4 or QuickTime video whose size can be read, so the app can give it its shape before it loads. A file of the same name in the hub's own `files/` wins over the stored full path, so a data folder that was moved still works.
 
 ## HTTP API
-User side:
-- `GET /api/messages?thread=&before=&limit=` → newest first, with reactions folded into their targets
-- `POST /api/messages` `{kind:'text'|'answer'|'reaction', thread?, reply_to?, ...body}` → stored; pushed to the agent stream
-- `POST /api/upload` (multipart, field `file`, multiple allowed) → `[{id,name,mime,size}]`. Stream to disk, don't buffer whole files in memory
-- `GET /files/:id` → original bytes, correct content-type, Range support (video)
-- `GET /api/threads` → `[{id, title, state, updated, unread}]`
-- `GET /api/events` → SSE: `message`, `update` (progress/edit/answered), `reaction`
-- `GET /api/push/key`, `POST /api/push/subscribe`, `POST /api/push/unsubscribe`
 
-Agent side (Bearer token):
-- `GET /agent/stream` → SSE of user messages not yet delivered (oldest first, including those sent while no agent was connected). The agent acks with `POST /agent/ack {ids:[...]}` (a channel inside the session, once the notification is written). Redelivers un-acked ones on reconnect, which makes it **durable**. **Hand-offs (v0.6.6):** a watcher that prints and exits (`channel/watch.ts`) posts `POST /agent/handed {ids}` instead (→ `{ok, handed}`; it falls back to `/agent/ack` on a 404). A handed message counts as received at the agent's next sign of life: any agent POST except `/agent/ack`, `/agent/handed`, `/agent/probe` and an idle presence (Stop and SessionEnd hooks; SessionEnd fires when a session dies). A stream connecting is no sign of life, and a new stream doesn't get a message still waiting for one. Without a sign of life within `redeliverMs` (2 min) it's offered again to the open streams and the next one, with `redelivered: true` (the channel's tag says `redelivered="1"`, and the instructions say to check journal and tasks before acting twice). Kept in memory: after a hub restart, waiting hand-offs are simply offered again
-- `POST /agent/send` `{kind:'text'|'progress'|'question'|'approval', thread?, source?, reply_to?, notify?:bool, ...body}` → `{id}`. Files: `files:[absolute local path]`; the hub copies them into `data/files` (the hub runs on the same machine)
-- `POST /agent/update` `{id, ...partial body}` for progress text / done, or an edit
-- `POST /agent/react` `{to, emoji}`
-- `POST /agent/threads` `[{id,title,state,updated}]` to replace the thread metadata
-- `GET /agent/history?thread=&limit=` lets the agent read back the conversation
-- `GET /agent/file/:id` → `{path}` (local path for the agent to Read)
+JSON in and out. An error is `{error, code?}`. A malformed address is 400, a wrong method outside the API 405, an unknown route 404.
 
-## Push (Web Push, VAPID)
-- Generate VAPID keys on first run (`data/vapid.json`). Use the `web-push` npm package if it works under Bun, else implement with `crypto.subtle`.
-- Send a push for agent messages with `notify !== false`: text, question, approval, progress only when `done` flips true. Payload: `{title: source ?? the agent's name (env HUB_AGENT_NAME, default "Companion"), body: first 120 chars, thread, id}`. Remove subscriptions that return 404/410.
+### Routes
 
-## PWA (web/)
-Phone-first, works on desktop. Light and dark. Calm, legible; no framework required.
-- `manifest.webmanifest` (name from `HUB_AGENT_NAME`, served dynamically or templated), icons (simple generated SVG/PNG), `sw.js` (push → showNotification; notificationclick → focus/open the thread). Cache the app shell only.
-- Layout: thread switcher (All + threads, unread dots) → message list → composer.
-- Messages: Markdown rendered and sanitized; long ones collapsible; the sender line on agent messages (see "Sender line"); timestamps; quoted reply preview when `reply_to`.
-- Images: originals, tap for a full-screen zoom/pan viewer; several images in one message as a grid. With a mouse only the main button drags the picture; a right-click (or a Control-click) opens the browser's menu and leaves the picture where it is, and a drag ends at the first move with the button up, so the picture never follows a mouse that isn't pressed. Video: inline `<video>` with Range. Other files: a download chip.
-- Question card: each question with its options as tappable rows (recommended marked), option images side by side when present, multi-select where `multi`, an "Other" text field, one Submit for all. After answering, show the chosen answers and disable the card.
-- Approval card: buttons; after a tap show the outcome.
-- Progress: a single updating bubble with a subtle working indicator until done.
-- Composer: text (Enter sends on desktop; newline on mobile), attach files (photos/videos/any), long-press or swipe a message → reply (quote) / react (👍 ❤️ 😂 👀 ✅ ❌).
-- "Enable notifications" button (must come from a user gesture; iOS requires the app to be installed to the Home Screen — show a hint when not in standalone mode).
-- Reconnect SSE automatically; queue outgoing messages while offline and retry.
+*Who:* **user** = an allowed login, with an unlocked session when the lock is on. **login** = an allowed login, locked or not. **action** = user, plus `X-Hub-Action: 1`. **agent** = the agent token. **peer** = a project's peer token. A test (`test/routes.test.ts`) keeps this table complete.
 
-## Channel adapter (channel/): Claude Code
-Model it on the official Telegram channel (`~/.claude/plugins/cache/claude-plugins-official/telegram/0.0.7/server.ts`). **Read it**: same SDK, same patterns.
-- MCP stdio server (`@modelcontextprotocol/sdk`), capabilities `{tools:{}, experimental:{'claude/channel':{}}}`. Do NOT declare `claude/channel/permission` in v0.
-- `instructions`: explain that the user reads the PWA, not the terminal; messages arrive as `<channel source="hub" ...>`; how to reply, ask, show progress, react; untrusted-content warning style like Telegram's.
-- Inbound: connect to `/agent/stream` (token from `HUB_TOKEN_FILE`, URL from `HUB_URL`), and for each user message emit
-  `notifications/claude/channel` with `{content, meta:{chat_id:'hub', message_id, thread?, user, ts, reply_to?, reply_to_text?, kind, answer_to?, image_path?/file_paths?, file_names?}}`. `content` for an answer: a readable rendering (e.g. "Answer to question 42 — pacing: Gentle; mode: Other: 'try both'"). Attachments: put local paths in meta (never in content). Ack after the notification is sent. Reconnect with backoff.
-- Tools: `reply {text, files?, thread?, reply_to?, source?, notify?}`; `ask {questions[...], thread?, source?}` (returns the message id; the answer arrives later as a channel event); `approve {prompt, detail?, options?, thread?, source?}`; `progress {id?, text, done?}` (no id → create, returns id); `react {message_id, emoji}`; `history {thread?, limit?}`; `set_threads {threads[...]}`.
-- Package it as a Claude Code plugin folder (`.claude-plugin/plugin.json` + `.mcp.json` running `bun run …`), mirroring the Telegram plugin, so it can be added through a local marketplace. Don't install or enable it anywhere; the operator does that.
+| Method | Path | Who | What it does |
+|---|---|---|---|
+| GET | `/` | login | the app's page |
+| GET | `/index.html` | login | the same page |
+| GET | `/manifest.webmanifest` | login | the web app manifest, named after the agent |
+| GET | `/icons/:name` | login | the app's icon, in several sizes |
+| GET | `/*` | login | any other file of the app |
+| GET, HEAD | `/files/:id` | user | a sent file; `?w=480` or `960` a small copy; `?download` |
+| GET | `/api/auth/status` | login | the lock's state and the passkeys |
+| POST | `/api/auth/lock` | login | lock now; `{all: true}` from an unlocked device locks every one |
+| POST | `/api/auth/register/options` | login | start adding a passkey; step-up after the first |
+| POST | `/api/auth/register/verify` | login | `{response, name?}` → `{ok, id}` |
+| POST | `/api/auth/login/options` | login | start an unlock or step-up; 409 with no passkeys |
+| POST | `/api/auth/login/verify` | login | `{response}` → `{ok, id}` |
+| POST | `/api/auth/passkeys/rename` | action | `{id, name}`; step-up |
+| POST | `/api/auth/passkeys/remove` | action | `{id}`; step-up |
+| GET | `/api/messages` | user | a page of messages, newest first |
+| POST | `/api/messages` | user | send a text, voice note, answer or reaction |
+| POST | `/api/messages/move` | user | file messages under another topic: `{ids, thread}`, `thread: null` for none. Answers with the moved `messages` too |
+| POST | `/api/upload` | user | multipart `file` parts → `[{id, name, mime, size}]` |
+| POST | `/api/dictate` | user | `{file, refine?}` → a recording's words, tidied |
+| POST | `/api/read` | user | `{thread, last_id}`: read up to here |
+| GET | `/api/threads` | user | topics, their projects and unread counts; `?lean=1` leaves out the log lines of topics with messages and names the list (`tag`); asked with `have=<tag>`, an unchanged one is `{same}` |
+| POST | `/api/threads/:id/archive` | user | archive a topic |
+| POST | `/api/threads/:id/unarchive` | user | bring it back |
+| GET | `/api/needs` | user | what waits for the user |
+| GET | `/api/search` | user | search messages |
+| GET | `/api/events` | user | live events (SSE); `?lean=1`: `threads-changed` instead of `threads` |
+| GET | `/api/config` | user | the app's settings and which features are on |
+| GET | `/api/commands` | user | the agent's slash commands |
+| GET | `/api/peers` | user | the sessions the agent can relay to |
+| GET | `/api/tasks` | user | the agent's background tasks |
+| GET | `/api/presence` | user | what the agent is doing |
+| GET | `/api/listening` | user | whether the agent is connected |
+| GET | `/api/icons/:name` | user | a project's icon, cached for good |
+| GET | `/api/icon` | user | the app icon's `{name, seed}` |
+| POST | `/api/icon` | action | `{seed}` |
+| GET | `/api/companion` | user | who the companion is; the hub's update state |
+| GET | `/api/companion/file` | user | `?name=` SOUL.md, USER.md or MEMORY.md, nothing else |
+| GET | `/api/usage` | user | how much of the Claude plan is used |
+| POST | `/api/projects/:key/link` | action | set or remove a project's Open app link |
+| GET | `/api/timers` | user | scheduled reminders |
+| POST | `/api/timers/:id` | action | `{at}`: move one |
+| POST | `/api/timers/:id/cancel` | action | cancel one |
+| POST | `/api/timers/:id/skip` | action | skip a repeating one once |
+| POST | `/api/threads/:id/tools/:tool` | action | open a tool in a topic |
+| POST | `/api/projects/:key/tools/:tool` | action | open a project tool's overview |
+| POST | `/api/threads/:id/board` | action | the same for `board`, for older apps |
+| GET | `/api/tools/:id/icon` | user | a tool's icon |
+| GET | `/api/panes` | user | the agent sessions |
+| GET | `/api/panes/:id/screen` | user | a session's screen |
+| GET | `/api/panes/:id/history` | user | a Claude session's transcript |
+| POST | `/api/panes/:id/keys` | action | press keys |
+| POST | `/api/panes/:id/prompt` | action | send a prompt, or a terminal's command |
+| POST | `/api/panes/:id/text` | action | type into a dialog |
+| POST | `/api/shells` | action | open a terminal; step-up |
+| POST | `/api/shells/shareable` | action | terminals that could be shared; step-up |
+| POST | `/api/shells/share` | action | share one; step-up |
+| POST | `/api/shells/:id/close` | action | end or unshare one |
+| POST | `/api/shells/:id/disarm` | action | ask for the passkey again |
+| GET | `/api/push/key` | user | the public key for Web Push |
+| POST | `/api/push/subscribe` | user | register a device |
+| POST | `/api/push/unsubscribe` | user | `{endpoint}` |
+| POST | `/api/push/status` | user | `{endpoint}` → `{registered, gone}` |
+| POST | `/api/push/test` | user | `{endpoint}`: send a test → `{ok, gone, status}`; 404 when not registered |
+| POST | `/peer/tell` | peer | a note for the agent |
+| GET | `/agent/stream` | agent | messages for the agent (SSE) |
+| POST | `/agent/ack` | agent | `{ids}`: received |
+| POST | `/agent/handed` | agent | `{ids}`: printed by a watcher |
+| POST | `/agent/probe` | agent | `{nonce}`: a health check → `{ok, listeners}` |
+| GET | `/agent/version` | agent | `{commit, started}` of the running hub |
+| POST | `/agent/send` | agent | send a text, progress, question or approval |
+| POST | `/agent/upload` | agent | like `/api/upload` |
+| POST | `/agent/update` | agent | change a text, progress or open approval |
+| POST | `/agent/react` | agent | `{to, emoji}` |
+| POST | `/agent/resolve` | agent | close a card |
+| GET | `/agent/history` | agent | read back or search the conversation |
+| GET | `/agent/file/:id` | agent | `{path, name, mime, size}` |
+| POST | `/agent/threads` | agent | set `title, state, updated` of the threads listed |
+| POST | `/agent/threads/:id` | agent | `{title?, state?}` of one |
+| POST | `/agent/threads/:id/messages` | agent | `{ids}`: move messages into it |
+| POST | `/agent/topics` | agent | publish the open topics |
+| POST | `/agent/topics/project` | agent | set the project of topics no longer open |
+| POST | `/agent/projects/:name/link` | agent | `{url, label?}`: a project's Open app link |
+| POST | `/agent/commands` | agent | replace the slash commands |
+| POST | `/agent/peers` | agent | replace the peers |
+| POST | `/agent/tasks` | agent | replace the background tasks |
+| POST | `/agent/presence` | agent | `{state, detail?, thread?}` |
+| GET | `/agent/timers` | agent | scheduled timers; `?all=1` also those ended in the last 30 days |
+| POST | `/agent/timers` | agent | set or replace a timer |
+| POST | `/agent/timers/cancel` | agent | `{id}` or `{key}` → `{cancelled, ids}` |
+| GET | `/agent/peer-tokens` | agent | the projects that can leave notes |
+| POST | `/agent/peer-tokens` | agent | make a project's token, or change its folders |
+| POST | `/agent/peer-tokens/revoke` | agent | `{project}` |
+| GET | `/agent/tools` | agent | installed tools and their instructions |
+| GET | `/agent/icon` | agent | as `/api/icon` |
+| POST | `/agent/icon` | agent | as `/api/icon` |
+| GET | `/agent/companion` | agent | what the companion last reported |
+| POST | `/agent/companion` | agent | `{folder?, engine?, model?}`, merged into what is known |
+
+`/api/panes*` is 404 without a multiplexer, `/api/shells*` when terminals are off.
+
+### Messages
+
+- **`GET /api/messages`** `?thread=&limit=` (default 50, at most 200), always newest first. `before=<id>` pages back, `after=<id>` alone gives the next ones after it. `around=<id>` gives a window, about 40% older than that message. `date=YYYY-MM-DD&tz=<getTimezoneOffset()>` gives the same window at the first message on or after that local midnight, or at the newest if there is none; a bad date is 400.
+- **`POST /api/messages`** `{kind, thread?, reply_to?, client_id?, …body}`. The same `client_id` (≤64) again stores nothing and returns the first message, so a send can be repeated safely. A reply without a `thread` goes to its target's. A reaction (≤16 characters) replaces the sender's last one; an empty one removes it.
+- A text's `refs: [{id, title}]` (at most 20) are the topics it names. One is kept only if that topic exists and `#title` stands in the text. The agent gets them in the body and as `topic_refs`.
+- **Answers.** Every question needs an answer: chosen labels or `{other: text}`. A card takes one outcome, answered or closed, and the first one wins: later ones get 409 (`already answered`, `already closed`). The card and the answer are saved together. The app sends the `edited_at` of the card it showed; if the card changed since, 409 `card_changed` and nothing is approved. An approval's answer keeps the `prompt` and `detail` that were approved. `{kind: "answer", to, dismiss: true}` closes a card without an answer and needs no step-up, since nothing is approved.
+- **`POST /agent/send`** `{kind, thread?, source?, reply_to?, notify?, client_id?, …body}` → 201 `{id}`, or 200 `{id, duplicate: true}` for a repeated `client_id`. `source` (≤100) names the session the agent passes a message on from. `files` are upload ids or absolute paths; the channel uploads, because the hub can hang on a folder macOS protects. Question ids must differ.
+- **`POST /agent/update`** `{id, …}` changes a text, a progress or an open approval. An answered or closed approval is 409, a question 400: send a new one and resolve the old.
+- **`POST /agent/resolve`** `{id, reason? (≤200), superseded_by?}`. For any card of the agent's it answers 200 with how the card ended: `{closed: true, state: "resolved", resolved, already?}`, `{closed: false, state: "answered", answered, answered_note?}` or `{closed: false, state: "dismissed"}`. `resolved` is `{by: agent | user, at, reason?, superseded_by?}`.
+- **`GET /agent/history`** `?thread=&limit=` (default 30, at most 200) `&before=&q=`, oldest first. `q` searches as `/api/search` does and adds a `snippet`. A full page means there may be more: ask again with `before` = the first id.
+- **`POST /api/read`**: `thread` null is messages without a thread; `"*"` or none is All as a whole (older apps). A mark only goes up, and never past the newest message, or later replies would be hidden. The user's other devices hear of it.
+
+### Files
+
+- An upload is written under a hidden name until it is whole. One that breaks off, is too large or is malformed leaves no file and no row.
+- `/files/:id` supports ranges (video needs them) and is cached for good.
+- **Nothing sent runs as the app.** Every type but pictures (not SVG), video, sound, PDF and plain text is served with a sandbox policy. A script goes out as plain text. A type that isn't a plain `type/subtype` becomes `application/octet-stream`. A PDF has no sandbox, since Chrome shows none in one.
+- `?w=480` or `960` gives a copy whose shorter side has that many pixels: JPEG, or PNG when it has transparency. `sips` makes it on the first request, and it stays in `data/thumbs/`, which is safe to delete. The original comes instead without `sips`, for moving pictures and SVG, for pictures up to 60 KB or over 120 megapixels, and for any other `w`.
+
+### The app's files
+
+- `no-cache` with an `ETag` from the content: a change shows at once, an unchanged file costs a 304.
+- The page's policy allows scripts, connections and pictures only from the hub (pictures also `data:` and `blob:`), inline styles, and frames only from the tools' origins; `frame-ancestors 'none'`. So a picture from another website in a message doesn't load, and an inline script wouldn't run.
+
+### Lists the agent publishes
+
+Each replaces the whole list, as a bare array or under its name (`{peers: [...]}`).
+
+- **Commands** `{name, description?, args?}`: names `[A-Za-z0-9_-]{1,32}`, a leading `/` is dropped. `GET` → `{commands, updated}`.
+- **Peers** `{name, kind?, state?, detail?, project?, path?}`, with `updated?` (ISO or ms) beside the list. A name is 1–64 letters, marks and digits of any script plus `_ . -`, NFC; a leading `@` is dropped. The answer is `{ok, count, rejected: [{name, reason}]}`. `path` is the project's folder, used for its icon and never sent to the app.
+- **Tasks** `{id, title, state: running | waiting | done, detail?, started?, thread?}`. One without an id or title is dropped; an unknown state becomes `running`. A `thread` keeps that topic live while the task runs or waits.
+- **Presence** `{state: idle | thinking | working, detail? (≤120), thread?}` → `{state, detail, thread, updated}`. Only the latest is kept, in memory. It falls back to idle after 10 minutes without an update and never notifies.
+- **Presence's thread** is the agent's focus, null for the main chat. The hub infers it from the newest message newly delivered and from every message the agent sends (never a reaction). A `thread` in the call wins; a call without one keeps it; idle clears it.
+
+### Other answers
+
+- **`GET /api/config`** → `name, login, agent_id, user_name, panes, shells, shell_share, dictation, refine, tools, board`. `board` is the board tool's origin, for older apps.
+- **`GET /api/listening`** → `{listening, last, started}`: whether an agent stream is open, when that last changed, when the hub started. After 3 minutes without one the app says the agent isn't connected.
+- **`POST /api/dictate`** → `{raw, refined, refine_status: done | failed | timeout | skipped | off}`. 501 without a transcriber, 502 when it fails. The refiner (`HUB_REFINE_CMD`) has 90 s.
+- **Voice notes.** `HUB_TRANSCRIBE_CMD` runs on each (`{in}`, `{out}`, 120 s by default). Lines `[M:SS] text` or `[H:MM:SS] text` become cues, and anything before the first cue is dropped as a header; output without cues is plain text. Pending ones run again after a restart.
+
+## Live events
+
+`GET /api/events` (SSE, a ping every 20 s). Nothing is replayed: after a gap the app asks for what it missed.
+
+| Event | Data |
+|---|---|
+| `message` | a new message |
+| `update` | a message whose body changed (progress, an edit, an answer, a transcript) |
+| `reaction` | `{to, reactions}` |
+| `moved` | `{ids, thread, by?}`: messages moved into a thread; `by: "user"` when done by hand |
+| `threads` | as `GET /api/threads` |
+| `threads-changed` | `{}`, to a `?lean=1` stream, which then asks for the list (hundreds of KB on a big hub; that answer is compressed, as `GET /api/messages` is) |
+| `needs` | `{items}`, once for a burst of changes |
+| `commands`, `peers`, `tasks`, `presence`, `listening`, `panes` | as their GET routes |
+| `timers` | `{timers}` |
+| `icon` | `{seed}` |
+
+## Delivery to the agent
+
+The hub keeps every inbound message (from the user, a peer or the clock) until the agent has it. Claude Code gives no receipt for a channel message, so the adapter gives one.
+
+- `GET /agent/stream` first sends every message not delivered yet, oldest first, then new ones. A voice note waits until its transcript is there or has failed.
+- **In the session** (`channel/server.ts`) each message is acked (`/agent/ack`) once the notification is written.
+- **A watcher** (`channel/watch.ts`) prints and exits, and the session reads the output later, if it's still alive. So it posts `/agent/handed` instead. The message counts as delivered at the agent's next sign of life.
+- **Sign of life:** any agent POST except `/agent/ack`, `/agent/handed`, `/agent/probe`, `/agent/companion`, `/agent/icon` and an idle presence. Going idle doesn't count, since that hook also runs when a session dies. A stream connecting doesn't, and neither does a session starting up.
+- Without a sign of life in 2 minutes the message is offered again to every open stream, with `redelivered: true`. A new stream isn't sent a message still waiting for its sign of life.
+- A hook names its session in `x-agent-session`. If another session speaks than the one at the hand-off, the message is offered again at once, once per message. The hub remembers the session over its own restart. A session that starts (also one resumed under its old id after a crash) or ends says so with `x-agent-edge: start` or `end`: it has read nothing since the hand-off, so what was handed over is offered again. `/agent/companion` names it too.
+- Hand-offs are in a table, so a message offered again after a hub restart is flagged as well.
+
+**Payload:** `id, ts, sender, kind, thread, reply_to, reply_to_text (≤300), body, files` (with local paths), `user` (the login; only on the user's own), `from: {project}` (a peer's), `redelivered`, and for an answer or reaction the message it points at. The stream also carries `probe {nonce}`, which isn't a message.
+
+## Push
+
+Web Push with VAPID keys made on the first run (`data/vapid.json`).
+
+- **What notifies:** an agent text, question or approval unless `notify` is false; a progress only when `done` turns true; a session that starts waiting. Never a peer's note, a timer, a reaction or presence.
+- **Payload:** `{title, body (≤120), thread, id, tag?, pane?, url?, card?, needs}`. `needs` is the Needs-you count, shown on the app's icon.
+- **Title:** the `source`, else the agent's name. A card's is `Needs you: <topic, source or agent>`; it has its own tag `card:<id>`, so a later message in the topic doesn't replace it, and it opens the queue at that card (`?needs=<id>`).
+- **A session's:** its title (the agent's name for its own), "Waiting for you", tag `pane:<id>`, opens `?pane=<id>`. At most one per session in 2 minutes; one that asks again sooner gets its push when the 2 minutes are over, if it still waits.
+- Urgent, kept 24 h by the push service. A 404 or 410 removes the address and remembers it, so `subscribe` with a dead address answers `{ok: false, gone: true}` and the app makes a new one. The app checks its registration at every start.
+
+## Needs you
+
+One list, made by the hub (`hub/attention.ts`), behind every count in the app.
+
+- `GET /api/needs` → `{items}`, oldest first: `{key: "card:<id>", type: "card", since, message}` for each question or approval without an outcome, not in an archived topic; `{key: "pane:<id>", type: "session", since, pane, title, project, agent}` for each blocked session. Nothing else counts.
+- **The queue** (`web/needs.js`): each card is answered in place and leaves once the hub has the answer. *Later* puts one at the end, on this device. A session shows what it asks, read off its screen by the app.
+- *Your move*, not counted: topics in the `you` lane with no question to answer.
+- *Change* on an approval asks what to change and sends both as one answer: `approval: ["Change: <note>"]`.
+
+## Chat and composer
+
+**The list** (`web/anchor.js` is the only code that moves it).
+
+- It holds one record: following the end, or message X with its top y px from the list's top. Only a person's scroll or a jump changes the record. After any change of layout the list goes back to it, so media that loads late never moves what is being read (WebKit has no scroll anchoring).
+- A view opens where it was left: kept two hours, also on the device, since iOS ends apps in the background. One left at its end opens at the newest.
+- "New since 9:48" stands above the first agent message since the view was last read. When it's above the screen, a pill goes there.
+- **Reading.** A topic's own view marks the whole topic read. All marks each topic only as far as its messages were on the screen.
+- A jump opens a window around the message; until that reaches the newest, live messages are counted, not attached.
+
+**Messages.**
+
+- Markdown, sanitized.
+- **Sender line:** the agent's icon and name; `<session or project> · via <agent>` for a message passed on; `<project> → <agent>` for a session's note; `Timer for <agent>`. The project of a passed-on message is saved when it arrives (`source_project`): from the peers list, else from the session's name. It is never the topic's project, since a session can write into another project's topic. In a project's conversation the icon shows only for a sender from another one.
+- On a phone Download is the share sheet, because a plain download strands an installed iOS app.
+
+**Sending.**
+
+- A message is put in an outbox on the device before it's sent (`outbox:<client_id>`; recordings in IndexedDB). One window sends, retrying after 1 to 30 s, so nothing is lost or sent twice.
+- In All the composer says where a message goes ("To Faye, no topic"). Drafts are kept per topic and per session.
+- `/` at the start lists commands and `@` lists peers. Picking one only inserts it, so `/new` can't go out by a stray tap.
+- `#` finds a topic by title or project (`web/refs.js`), open ones first, then closed and archived, marked so; a bare `#` lists only open ones. As the first character, picking one opens it with the box ready; what was written after it, and the files, come along. After other words it writes `#Title` into the text, a long title cut short (its `(…)` part left out, then about 40 columns at a word, with `…`), and the message carries `refs`; in the chat that name opens the topic. `# Heading`, `#1`, a link's `#` and a word nothing matches stay text.
+- An empty composer records, up to 10 minutes. ✨ makes the recording a draft to review instead of sending it.
+
+**Layout.** From 900 px wide: a sidebar, a column for the chosen project, the conversation. Below that: one view and sheets.
+
+**Updates.** The service worker goes to the network first and to its cache after 3 s. Its cache name `shell-vNN` must equal `APP_VERSION` in `web/app.js`. A waiting update never reloads the page over a recording, an unsent file, a dictation or an open tool.
+
+**At a desk.** Back and Forward go between the places visited; not on a phone, where an edge swipe would do it by accident. 1–9 pick an option of a question. A number never answers an approval or a permission, and never sends.
+
+## Topics and projects
+
+**Threads.** `GET /api/threads` → `{threads, general_unread, general_last, projects: {<key>: icon url}, project_links: {<key>: {url, label}}}`. A thread is `{id, title, state, updated, last, unread, lane, detail, history, project, closed?}`. A thread exists once it has a message or a title.
+
+- `POST /agent/threads` changes only the threads listed. One listed without a state loses its state, except `archived`, which stays.
+- `POST /agent/threads/:id`: a missing field keeps its value; `state: "open"` or null clears the state.
+- **Archived** topics leave the lists. A new message from the user or the agent brings one back. A reaction, a session's note or a timer doesn't.
+- **Moving messages** keeps their ids and times. The moved ones count as read, while replies already waiting there stay unread. An archived thread comes back; unknown ids are ignored. → `{ok, moved}`.
+
+**Topics** are the threads the agent has open. `POST /agent/topics` `[{id, title, lane, detail, updated, project?, path?, history?}]` publishes all of them.
+
+- `lane` is who's next: `you`, `others` or `mine`. `detail` is the next step, one line. `history` is the last 8 lines of its log.
+- One left out loses its lane, detail and history, keeps its title and project, and is marked `closed`. Listing it again clears that.
+- `POST /agent/topics/project` `{<topic id>: <project> | null}` (≤1000, else 413) sets the project of topics no longer listed → `{ok, count, unknown}`. It never makes a topic or changes a state.
+
+**Projects** come from topics, peers and sessions, matched without regard to case.
+
+- A project's folder is the topic's `path`, a session's folder, or its name looked up under the icon roots (`HUB_ICON_ROOTS`, default the home folder), one level down at most.
+- **Icon** (`hub/icons.ts`), only for folders inside those roots: the largest `*icon*.png` in `brand/icon/` or `brand/`, which comes first because that mark was chosen on purpose; else the Xcode app icon; else a web icon. Shrunk to 96 px. Without one, the project's initials.
+- **Conversation:** thread `project-<key>` (or `project-<key>~…`) talks to the project's session. Its messages start with `@<peer> `, which the app hides, so the agent's normal relay handles them.
+- **Open app link:** https, or http on localhost; no user info; ≤500 characters; `label` ≤24. An empty or null `url` removes it. It opens in the browser, never inside the app.
+
+**One status scale.** Red: the user must act (lane `you`, a blocked session, an error). Amber: someone else has it (`others`, a waiting peer). Green: moving (`mine`, working). Empty: nothing happening. A live topic, one the agent or a running or waiting task is on, pulses green unless it's red. A project shows its worst.
+
+**Moving a message.** Its menu files it under another topic, or none, with Undo, also back into a topic that was gone without it. Every open view stays where it is (`moved` with `by: "user"`).
+
+**Quiet topics.** In All topics, those without a message for three weeks fold away at the end, unless something in them is unread or waits for an answer. They can be archived together, with one Undo.
+
+**What's new.** "↑ N new" goes up to the first message that came since the last look. In All it stays on offer over a restart until those topics are read. A view opened at a kept place counts what came below it.
+
+## Search
+
+- `GET /api/search?q=&thread=&type=&before=&limit=` (default 30, at most 100), newest first, each with a `snippet` of about 140 characters. `q` is at most 200 characters and 8 words.
+- Every word must appear as part of the text, in any case; `%` and `_` are plain characters. Words of 3 or more characters use the trigram index; shorter ones, common in Chinese and Japanese, and a search inside one topic read the rows.
+- `type` is `photo`, `video`, `audio` or `file`; it also works without words.
+- Indexed: text, transcripts, card prompts and options, file names. Not answers or reactions, which point at messages that are. The index follows every edit.
+- The app lists projects, topics and sessions by name first (`web/find.js`), then messages.
+
+## Sessions
+
+See and answer agent sessions in a terminal multiplexer. On when herdr (`HUB_HERDR_BIN`) or Rex (its installed CLI or `HUB_REX_BIN`; `off` disables it) is there. All of that is in `hub/panes.ts`. The hub calls the CLI with an argument list, never a shell.
+
+**The list.** `GET /api/panes` → `{panes, updated, providers}`.
+
+- A pane is `{id, title, agent, status, cwd, project, focused, changed, from, stale?, shell?, companion?}`. `status` is `idle`, `working`, `blocked`, `done` or `unknown`. `companion: true` marks the companion's own session: its transcript is the main chat, so it shows its screen.
+- A provider is `{name, ok, since, next_try}`: since when it hasn't answered, when it's asked again.
+- The hub polls every 3 s while someone looks at sessions, 6 s with an app open, 15 s otherwise, and 0.6 s after a write. SSE `panes` goes out when something changed.
+- **Not answering is not ended.** When a multiplexer fails, its panes stay as last seen for 10 minutes with `stale: true`; after that, asking for one is 503. One session that hangs while the others answer stays listed for as long as its multiplexer names it. The app never calls a session ended from a list that lacks it while a multiplexer is silent. Only a 404 means the session ended. A stale pane never notifies, and one that returns in the same state isn't news. A multiplexer's first answer notifies nobody.
+
+**Rex is asked gently**, because hundreds of calls a second once froze it.
+
+- At most 4 `rex` processes run at once, 2 for the list and 2 for the user. After a failed list the hub waits 5 s, doubling to 5 minutes.
+- Every call passes `--autostart=false`: starting Rex again would end every session in it.
+- Every call about a block names its session, since Rex 1.0 finds it no other way. The CLI is the newest build's in Rex's server folder, since `Versions/Current` can stay on an old one.
+
+**The screen.** `GET /api/panes/:id/screen?lines=` (default 60, at most 400) `&ansi=1` → `{id, text, ansi?, status, updated}`. The app reads it every 1.5 s, joins lines wrapped at the desk's width and wraps them for the phone (`web/term.js`). The real pane is never resized. After two failed reads the app says it can't reach the session and stops answers until a read works.
+
+**Writing.** One write at a time per session, each kept in `pane_actions`. Just before each, the hub asks that session alone who is in front: a pane that is gone, or has no agent in it, is 404, so a prompt never lands in a plain shell.
+
+- `keys {keys, expect?, cursor?}`: at most 8 of `1`–`9`, `y`, `n`, `enter`, `esc`, `tab`, `shift+tab`, `up`, `down`, `left`, `right`, `space`, `backspace`; `ctrl+c` for terminals only.
+- `prompt {text, files?, confirm?}`: up to 4000 characters and 4 pictures (upload ids). Each picture becomes a line `Picture: <path>`, since Claude Code reads a picture from a path. `confirm` is for terminals.
+- `text {text, expect?}`: types without Enter, also under a dialog; no control characters.
+- `expect` is the question being answered (`questionKey` in `web/dialog.js`), `cursor` the option that arrows count from. The hub reads the screen again; if it asks something else, nothing is sent: 409 `question_changed`.
+- Errors: `agent_blocked` 409 (a prompt while a dialog is up), `agent_not_found` 404, `unreachable` 503, `timeout` 504, others 502. `typed` (502) means the text went in but Enter failed; the app clears its line so it isn't typed twice. `maybe` (502) means the paste timed out: it may be there, so the app keeps the line and says to look first. After a timeout no Enter is sent again: it could answer a dialog that came up since.
+
+**Dialogs as cards** (`web/dialog.js`). A Claude Code question, permission prompt or short menu at the bottom of the screen becomes a card. Anything it can't read with confidence stays on the screen, with a row of keys. A digit picks an option, or ticks a box in a multi-select, where Next sends the right arrow. A menu without numbers takes arrows and Enter. Cancel sends Esc.
+
+**The transcript** (`hub/transcript.ts`), Claude sessions only. `GET /api/panes/:id/history?before=&after=&session=&limit=` (default 20, at most 100) → `{id, session, items, next, end}`, or 404 `no_transcript`.
+
+- The file is found through the session's process id, else the only live session in that folder; never by a guess between several.
+- `before` pages back by byte offset: `next` is where the page starts, null at the file's start. `after=<end>` reads what was added since, and adds `more` when it stopped at 4 MB and `errors` (the `tid`s of tool calls that failed). Offsets count only with the same `session`: another one answers `{session, reset: true}`, an offset past the end `restart`.
+- Items: `user`, `assistant`, `tool` (one line, ≤160, with `tid` and `error?`), `peer`, `note`, `queue`. Text is cut at 8000 characters (`cut`). Thinking, meta lines and sidechains are left out.
+- Lines over 4 MB are skipped, and one page reads at most 32 MB.
+
+**As chat.** A Claude session opens as its transcript, with the screen one tap away. A prompt sent while it works is queued, as at the desk. The send button is Stop (Esc) while it works and the line is empty, except for 1.5 s after a send, so a second tap can't stop what was just sent. An ended session keeps its chat and what was typed.
+
+## Terminals
+
+Plain shells (`hub/shells.ts`). Off unless `HUB_SHELLS` is `on`, `rex` or `herdr`; they need the passkey lock.
+
+- Only a terminal the user opened or shared here is ever shown, two at most (409 `too_many`).
+- **Folders:** real paths inside the icon roots. `data/shells.json` (`HUB_SHELLS_FILE`) can add `projects`, `deny` folders, and allow sharing with `share: true`.
+- **Open:** `POST /api/shells` `{pane}` (in that session's folder) or `{project}`. A terminal already open there is returned (`reused`). It is a login zsh with a short fixed environment and none of the hub's settings, plus `BEBOP_SHELL=1`.
+- **Share:** `shareable` → `{terminals: [{id, title, cwd, project, backend}]}`: plain panes in allowed folders, never one that ran an agent or is named after one. `share {id}` takes one of those.
+- **Typing** goes through `/api/panes/:id/prompt` (one line) and `keys`; `text` is refused. It needs a step-up or a write in the last 5 minutes; `disarm` ends that, and the app calls it when it goes to the background.
+- A risky command (deleting, `sudo`, `git push`, piping into a shell and so on) is 409 `confirm` with a `reason` until sent with `confirm: true`. This is a speed bump, not a sandbox.
+- **Identity:** the shell's process id is noted. Before each write and once a minute, another process, an agent in front or a missing pane ends it. A multiplexer that doesn't answer ends nothing.
+- **End:** when the user leaves or closes it, after 10 minutes idle (a running command counts as use for up to 2 hours), and when the hub starts. An opened terminal is closed, and only after its process is checked; a shared one is only no longer shown.
+- **Other errors:** `lock_off` 403, `stepup` 403, `no_folder`, `share_off` and `not_shareable` 404, `not_allowed` 400.
+
+## Reminders
+
+Timers the agent sets (`hub/clock.ts`). They are in the hub, so they outlive its session.
+
+- **Set:** `{text (≤2000), at, repeat?, thread?, key? (≤100), id?}` → the timer with `due_local` and `replaced`; 201 when new. `at` is ms or ISO 8601 with a time; without an offset it's the hub machine's local time. A date alone, a time more than 60 s past or more than 5 years ahead is refused.
+- `repeat` is `daily`, `weekdays`, `weekly` or `every N m|h|d`, at least 15 minutes apart. Day repeats keep the clock time across time changes.
+- With an `id`, or a `key` that a scheduled timer has, it replaces that timer: a `thread` or `repeat` left out is cleared, a `key` left out is kept. A `key` another scheduled timer has is 409.
+- **Firing** stores a `clock` message in the timer's thread and moves the timer on, in one step. It reaches the agent like a user message, shows quietly, and never notifies or counts as unread. One missed while the hub was down fires once at the next start, with `late: true`; missed repeats don't pile up. A timer that can't fire is tried again every 15 s.
+- **The user** can move, cancel or skip one. A timer that doesn't repeat can't be skipped (400). The agent gets a note with `change: moved | cancelled`, `due`, `was`, `by`, and `skipped: true` for a skip. That note shows nowhere in the app.
+
+## Notes from sessions
+
+`bebop tell` lets a project's session leave the agent a note without knowing its session, and nothing is lost while the agent restarts.
+
+- **Tokens.** `POST /agent/peer-tokens {project, folders, rotate?}` → `{project, made, rotated, folders, token_file}`. For a project that has a token it only replaces the folders; `rotate: true` makes a new one. A folder belongs to one project (409); `/` and the home folder are refused. The token goes to `data/peer-tokens/<project>.token` (0600), the folder map to `folders.json` beside it. All sessions run as one user, so a token names the sender; it isn't a wall between sessions.
+- **`POST /peer/tell`** `{text, files?, thread?, session?}` → 201 `{id, thread}`. The project is the token's, never the request's. `thread` defaults to `project-<key>`; another must belong to the project (400). `session` is only a claim, and is shown as one.
+- **Limits:** text ≤16,000 characters (413), 10 files, 20 notes per project in 10 minutes (429).
+- **Files** are absolute paths, symlinks resolved, inside the project's folders, the icon roots or the temp folders; no hidden path segment, no `*.token`, nothing in the hub's data folder.
+- A note reaches the agent like a user message, with `from: {project}` and no `user`. It doesn't notify, count as unread or bring back an archived topic. Leaving one is no sign of life.
+- **`bebop tell "text" [file …] [--thread <id>]`**, or `-` for stdin, picks the project by the deepest registered folder around the working one. Exit 0 sent, 1 refused, 2 usage or no token here, 3 hub unreachable. `BEBOP_HUB_URL` and `BEBOP_DATA_DIR` override the defaults.
+
+## Tools
+
+A tool is a separate web app shown beside the chat in a frame, whose posts go into the topic as the user's. It has a manifest, an entry in the hub's list, and speaks [bebop-tool v1](#bebop-tool-v1). `examples/tools/hello` is the smallest one.
+
+### Manifest
+
+`bebop-tool.json` at the tool's root, checked in `hub/tools.ts`:
+
+| Field | Rule |
+|---|---|
+| `bebop` | `1` |
+| `id` | `^[a-z][a-z0-9]{1,15}$`; not chat, message, user, kind, thread, image, file, voice, raw, dictated, answer, reply or tool, because it prefixes the channel's meta keys |
+| `name` | ≤40 characters |
+| `version?`, `description?` | ≤40, ≤300 |
+| `icon?` | an `.svg`, `.png` or `.webp` path inside the tool |
+| `scope?` | `topic` (default) or `project` |
+| `frame` | `{url, link?, allow?}`. `url` starts with `/` and contains `{instance}`; both paths may use `{page}`. `link` defaults to `url` without its query. `allow`: ≤10 frame permissions it asks for |
+| `instance?` | `{pattern}`: a regex (≤200) that accepts the hub's ids, `[A-Za-z0-9_-]{6,64}` |
+| `ref?` | ≤6 keys `[a-z]{1,16}`, not `id`: the only keys a post may carry. A project tool also gets `page` |
+| `install?` | ≤10 argument lists, never a shell string |
+| `serve?` | `{command?, port?, health?}`, `command` as an argument list of 1–40 strings (≤500 each) |
+| `secrets?` | ≤20 names of environment variables it may take from the hub's; never `HUB_*` |
+| `requires?` | `{claudeLogin?}` |
+| `agent?` | `{cli?, instructions?}`: what the agent is told; `{cli}` in the text becomes the absolute path. ≤2000 characters, of which the agent gets 800 |
+
+### Listing and installing
+
+- `data/tools.json` (`HUB_TOOLS_FILE`) is an array, or `{tools: [...]}`, of `{source, origin, port?, run?, env?, allow?}`. The hub reads it once, at start. A bad entry is logged and skipped; the first tool with an id wins.
+- `source` is a folder, used in place, or `git+<url>#<ref>`. `origin` is where the app reaches the tool: https, or http on localhost, and never the hub's own, because the frame may use same-origin features. `allow` grants frame permissions beyond `clipboard-write` and `fullscreen`.
+- Only `bun run tools` (`scripts/tools.ts`: `add`, `install`, `list`, `update`, `remove`) fetches code. It shows the manifest and the exact commands and asks first; off a terminal it needs `--yes`. A clone goes to `tools/<id>/` beside the list and is pinned in `tools.lock.json` to its commit. Removed clones go to the Trash.
+- The hub loads a git tool only when the checkout is at the pinned commit, the ids match, and its install steps succeeded for that commit. Nothing updates by itself.
+
+### Running (`run: true`)
+
+- The hub starts `serve.command` in the tool's folder, in its own process group. Output goes to `data/logs/tools/<id>.log`, which moves to `.log.1` over 10 MB.
+- **Environment,** later ones win: `PATH HOME USER LOGNAME SHELL TMPDIR LANG TERM TZ`, `LC_*`, `MISE_*`, its `secrets`, and with `requires.claudeLogin` the Claude login (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_CONFIG_DIR`); `BEBOP_HUB_ORIGIN` (the app's origins, separated by spaces); the entry's `env`; `PORT` (the entry's `port`, else `serve.port`) and `BEBOP_TOOL_ID`. Never `HUB_*`.
+- **Health:** `GET http://127.0.0.1:<PORT><serve.health or />`, 2 s, status under 400 is up. Asked every second until it's up, then every 5 s.
+- When it exits, the rest of its group is ended and it restarts after 1 s, doubling to 60 s, back to 1 s after a healthy minute. It isn't started on a port something else holds, since that server would pass the health check.
+- Stopping the hub sends SIGTERM, then SIGKILL after 5 s. A pid file lets the next hub end a server that a crashed one left.
+
+### Instances and pages
+
+- Opening a tool → `{tool, instance, origin, frame, link, scope, page}`, plus `project` from the project route. The instance is made on first use from the thread id or project key: other characters become `-`, 6–64 long, `-2`, `-3` when taken. An unknown tool is 404.
+- A **topic tool** has one instance per topic; its `page` is the thread id.
+- A **project tool** has one instance per project (`desk` when the topic has none) and a page per topic, plus the page `overview`. The project route opens `overview`; its body may give the project's `name`; for a topic tool it is 400. The first instance of a project takes over an existing topic instance of that tool.
+- `POST /api/messages` takes `tool: {id, instance, ref, link?}`. It is kept only if the instance is this thread's. `ref` keeps the manifest's keys with string (≤200) or number values; `link` (≤500) only on the tool's origin. Anything else is dropped and the message still goes.
+- **A project tool's post** goes to its page's topic whatever `thread` says: `ref.page`, else the thread it was sent in, must be a page of that instance or a topic of its project, else 400. `overview` has a topic of its own, `<key>~<tool>`, made at the first post.
+- `GET /api/config` lists `tools: [{id, name, version, icon, origin, scope, frame, link, allow, up}]`. `up` is true or false for a tool the hub runs, else null.
+
+### In the app
+
+One panel at a time: a column on a wide window, a full sheet on a phone. It follows the topic with the same tool. The frame has `sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads"` and `referrerpolicy="origin"`. It can't navigate the app, and browsers ignore `alert`, `prompt` and `confirm` in it. After 12 s without an answer the panel says so.
+
+## bebop-tool v1
+
+The public contract between the app and a tool's page, over `postMessage`.
+
+**Envelope.** Every message is an object with `protocol: "bebop-tool"`, `v: 1` and a `type`. The app accepts one only from the tool's origin and from the frame's own window, and posts only to the tool's origin, never `*`. A tool should talk only to `window.parent`, after `init` only to the origin that sent it, and send a CSP `frame-ancestors` with the hub's origins (`BEBOP_HUB_ORIGIN`).
+
+| Tool → app | Fields | Meaning |
+|---|---|---|
+| `hello` | `versions: [1]` | send until `init` arrives; ignored unless the list has `1` |
+| `ready` | `link?` | the page is up; `link` (on the tool's origin) is used for "Open on its own" |
+| `status` | `text`, `busy` | a line under the panel's title, 80 characters shown; also counts as `ready` |
+| `post` | `id`, `text`, `key`, `link?`, `files?`, `ref?` | put a message in the topic as the user |
+
+| App → tool | Fields | Meaning |
+|---|---|---|
+| `init` | `instance`, `page: {id, title}`, `title`, `agent: {id, name}`, `user: {name}` | the answer to `hello`; `title` equals `page.title` |
+| `post-ack` | `id`, `ok`, `error?` (≤200) | the post is in the topic, or was refused |
+
+**`post` fields**
+
+- `id`: a string of at most 100 characters, given back in `post-ack`. A post without one is ignored.
+- `text`: trimmed and cut at 4000 characters. A post with no text and no files is refused.
+- `key`: names the post for good; the first 200 characters count. The same `key` from the same instance posts once, so a tool may retry after a timeout. Without a `key` every try posts again.
+- `link`: ≤500 characters, on the tool's origin. Without one, the link from `ready` is used.
+- `ref`: `{key: string | number}`. Only the manifest's `ref` keys are kept, strings up to 200 characters.
+- `files`: at most 4 of `{name, mime, data}`, 10 MB in all. `mime` is `image/png`, `image/jpeg`, `image/webp`, `application/json` or `text/plain`. `data` is a data URL whose type equals `mime`; or for JSON an object or string; or for text a string. In names, characters outside `A-Z a-z 0-9 _ . - space` become `_`; the rest is cut at 100.
+
+**What arrives.** The message reads `📌 <Tool>: <text>` (`📌 Board #2: …` when the text starts with `#<number>`), then a blank line and the link. It carries `tool: {id, instance, ref, link}`. Its `client_id` is `tool:<id>:` and the first 40 hex characters of SHA-256 of `<instance>:<key>`. The agent gets `tool=<id>`, `<id>_id=<instance>` and `<id>_<key>` for each ref key.
+
+**Pace.** One post every 2 s per tool. A sooner one waits in a queue of 5 and is acked once sent. 20 in a minute at most, counting queued ones. Sending may take 9 s after leaving the queue, so a tool should wait about 30 s for its ack.
+
+**Errors** in `post-ack`: `empty post`, `at most 4 files`, `file type not allowed: <mime>`, `bad file data`, `files too large (10 MB in all)`, `no topic`, `timed out`, `too many posts; wait a moment` (queue full), `too many posts; wait a minute`, `upload failed (HTTP <status>)`, or the hub's own.
+
+**Board's older protocol.** A tool with the id `board` may still speak `board-host` v1: `hello` → `init {deliver: [agent id], defaultAnswerer: agent id, user}`; `status {drawing, openThreads}`; `comment {id, context}` → `comment-ack`. `context.boardId` must be the instance. The post is `#<n>: <text>` with `board-snapshot.png` and `board-context.json`, ref `{thread, number}` and the comment's id as `key`. `HUB_BOARD_ORIGIN` still adds a built-in `board` tool; both are deprecated.
+
+## Settings, icon and usage
+
+- **App icon** (`web/mark.js`, `hub/raster.ts`): drawn from the agent's name and a seed, 0–99999, or -1 for the original mark. Served as `icon.svg`, `mark.svg`, `maskable.svg`, `icon-192.png`, `icon-512.png`, `maskable-512.png`, `apple-touch-icon-180.png` and `favicon-64.png` under `/icons/`. iOS keeps the old Home Screen icon until the app is added again.
+- **Companion:** `GET /api/companion` → `{name, role, engine, model, since, folder, files: [{name, size, modified}], bebop}`. `role` is the first sentence of its SOUL.md. `bebop` compares the hub's checkout with its remote, fetched at most once an hour: `{running, commit, date, state: current | available | unknown, behind, ahead, source, reason}`.
+- **Claude usage:** `GET /api/usage` → `{windows: {five_hour?, seven_day?}}`, each `{used (0–100), resets_at, updated}` in epoch seconds.
+  - Read, at most every 15 s, from files a status line step writes (`README.md`, Claude usage).
+  - Only reports for the latest reset still ahead count. `used` is the highest of them, since an idle session keeps an older, lower number. A report more than 20 points below means usage was reset inside the window, and the count starts again there.
+
+## Backups
+
+`hub/backup.ts`. How to restore is in `README.md`, Backups.
+
+- One minute after a start, then once each day, checked hourly. `HUB_BACKUP_DIR`: default `<data>/backups`, `off` for none.
+- `hub-YYYY-MM-DD.sqlite` (0600) is checked before it gets its name. Kept: the newest 7, and the first of each of the 4 weeks before. Only files with exactly that name are ever removed; `files/` only grows.
+- A chosen folder must exist, and one under `/Volumes` must be on a mounted drive: the hub never makes it, or a missing drive would fill the main disk.
+- Left out: `agent.token`, `vapid.json`, the tools and terminals files, peer tokens.
+
+## Publishing the app
+
+`hub/published.ts`, `scripts/app.ts`: so unfinished work in `web/` doesn't reach the phone.
+
+- `bun run app publish` copies `web/` to `data/app/v<number>-<8 hex>/` and names it in `data/app/current.json` (`{current, history}`, six earlier ones). `back` returns to the one before; `direct` serves `web/` itself.
+- The hub reads `current.json` on every request, so no restart is needed. No file, a bad name or a copy that isn't whole: `web/` is served.
+- Publishing is refused when `APP_VERSION` and the shell version differ, a file is missing or doesn't parse, or that version was already published with other files.
+
+## Channel adapter
+
+`channel/`, for Claude Code. `HUB_URL`, `HUB_TOKEN_FILE`.
+
+**`server.ts`** is an MCP stdio server with the `claude/channel` capability. Each message becomes `notifications/claude/channel` with `{content, meta}`; `HUB_INBOUND=off` leaves only the tools. An ack that fails is sent again, and a message waiting for its ack isn't shown twice. It reconnects after 1 to 30 s.
+
+- **Meta:** `chat_id` (`hub`), `message_id`, `ts`, `kind`, `user`, `thread`, `reply_to`, `reply_to_text`, `redelivered="1"`; `answer_to`, `dismissed="1"`; `image_path`, `file_paths` (joined with `;`), `file_names`; `voice_path`, `voice_duration`; `topic_refs` (ids of the topics named with `#`, joined with `;`), `topic_ref_titles` (same order; a `;` in a title becomes a space); `dictated` (`refined` or `raw`), `raw_transcript_path`; `tool`, `<tool>_id`, `<tool>_<key>`; `from_project`, `from_session`; `timer_id`, `due`, `repeat`, `key`, `late="1"`, `change`, `by`. Paths are never in the content.
+- **Safety:** a `<` before `channel` or `system-reminder` is written `&lt;`, in messages and tool results, so text can't forge a block. In lists an entry's later lines are indented, so they can't pass for another entry. A peer's note says it is information, not the user's word.
+- **Tools:** `reply`, `ask`, `approve`, `resolve`, `progress`, `react`, `history`, `topic`, `set_threads`, `set_commands`, `set_peers`, `set_tasks`, `presence`, `schedule`, `timers`, `cancel_timer`.
+- **Arguments** (`channel/args.ts`) are checked before anything is sent. What can only mean one thing is put right (`"#12"` for an id); what would be lost is refused, with the argument's name; an unknown argument is ignored and named in the result.
+- Each send has a `client_id` and is tried again after 0.5, 2 and 5 s, so a hub restart neither loses nor doubles it.
+- At start it tells the hub its folder and engine, and adds the installed tools' instructions to its own.
+
+**`watch.ts`** receives without the channel flag: it prints the next message as a `<channel>` tag, reports the hand-off and exits, which wakes the session. Once it has printed it exits 0 whatever the hub does. Exit 2: the token is unreadable or refused. Exit 3: 5 failed connects in a row (`HUB_WATCH_FAIL_AFTER`); `--patient` keeps trying.
+
+**`check.ts`** `[--strict] [--hello TEXT] [--quiet]` checks the settings, the token and a round trip. Exit 0 ok, 2 settings, 3 unreachable, 4 token refused.
+
+**`scripts/presence.ts`** `<state> [detail]` or `--hook` prints nothing, always exits 0 and takes at most 1.5 s, so it can't hold up a session. With `HUB_ENV_FILE` set, it and the watcher take no default settings, and it reports failures on stderr.
+
+**Facts about channels** (Claude Code docs, checked 2026-10-20; a research preview):
+
+- Meta keys must match `[A-Za-z0-9_]`; others are dropped without a word. `source` is the MCP server's name, so it must be named `hub`.
+- A custom channel loads with `claude --dangerously-load-development-channels server:hub`.
+- A stdio server that negotiates MCP revision 2026-07-28 is not registered as a channel: set `MCP_PROTOCOL_NEGOTIATION=legacy`.
 
 ## Quality bar
-- `bun test`: hub API tests (auth both sides, durable redelivery of un-acked messages, upload + Range, question → answer flow, progress update, push subscription cleanup).
-- `README.md`: what it is, run it (`bun install && bun run hub`), expose with `tailscale serve`, connect Claude Code, env vars. Generic: no personal details.
-- `.gitignore`: `data/`, `node_modules/`.
-- Keep it small and readable. Prefer the platform (Bun.serve, bun:sqlite, Web Push, SSE) over dependencies.
 
-## Channel facts (Claude Code docs, checked 2026-10-20; channels are a research preview)
-- Meta keys must match `[A-Za-z0-9_]`; other keys are silently dropped. `source` is set automatically from the MCP server name, so name the server `hub`.
-- A custom channel loads with `claude --dangerously-load-development-channels server:<name>` (plain `.mcp.json` entry) or `plugin:<name>@<marketplace>`. It can run alongside an allowlisted one: `--channels plugin:telegram@claude-plugins-official --dangerously-load-development-channels server:hub` (to be tested).
-- Stdio servers that negotiate MCP protocol revision 2026-07-28 are not registered as channels. Set `MCP_PROTOCOL_NEGOTIATION=legacy` in the server's env (put it in the `.mcp.json` `env`).
-- Notifications are fire-and-forget: Claude Code sends no ack. That's why the hub keeps un-acked messages: the adapter acks after `mcp.notification()` resolves, and anything sent while the session was down is redelivered on reconnect.
-- Permission relay (`claude/channel/permission`, v2.1.234+) exists. It's a later step, because it requires the channel to authenticate the sender.
-
-## v0.1: slash commands and peers
-Both lists are published by the agent and replaced as a whole; the hub stores and shows them and attaches no meaning to them.
-- Data: `commands(name PK, description, args, pos)`, `peers(name PK, kind, state, detail, project, pos)`, `lists_meta(name PK, updated)`.
-- Agent side: `POST /agent/commands [{name, description?, args?}]` (or `{commands:[…]}`; a leading `/` is stripped; names `[A-Za-z0-9_-]{1,32}`). `POST /agent/peers {peers:[{name, kind?, state?, detail?, project?}], updated?}` (or a bare array; a leading `@` is stripped; names: letters, marks and digits in any script plus `_ . -`, 1–64, NFC-normalized (`Zoë`, `Renée`); `updated` is an ISO time or ms, default now). Answer `{ok, count, rejected: [{name, reason}]}`: each refused entry and why (no name, too long, other characters, listed twice); the hub logs them and the channel's `set_peers` result names them.
-- User side: `GET /api/commands` → `{commands, updated}`, `GET /api/peers` → `{peers, updated}`; SSE events `commands` and `peers` with the same shapes.
-- Channel tools: `set_commands {commands}`, `set_peers {peers, updated?}`. The instructions tell the agent that `/name` arrives as text, that a message starting with `@name` is for that peer (relay it, report back with `source` = the peer), and that `/peers` asks it to re-publish the list.
-- PWA: `/` at the start of the composer opens a command list above it, filtered as you type (↑/↓, Enter/Tab, Esc on desktop; tap on a phone; IME-safe). `@` anywhere opens the peer list. Picking inserts `/name ` or `@name `; nothing is sent until the user sends, so `/new` can't go out by a stray tap. A Peers button in the top bar opens a sheet: state dot, name, state, detail, project, "updated N min ago" and Refresh (sends `/peers`). Tapping a peer starts `@name ` in the composer. A dot on the button marks a peer that is `waiting`.
-
-## v0.2: voice notes
-- `kind: 'voice'`, body `{files:[audioId], duration, transcript, transcript_cues?:[{at, text}], transcript_status:'pending'|'done'|'timeout'|'failed'|'off'}`. User side: `POST /api/messages {kind:'voice', files:[id], duration, thread?, reply_to?, client_id?}` after `/api/upload`.
-- Optional transcriber: env `HUB_TRANSCRIBE_CMD` (shell template, `{in}`/`{out}` are shell-quoted paths) and `HUB_TRANSCRIBE_TIMEOUT_S` (default 120). While `pending`, the note is held from `/agent/stream`. When the command finishes (or fails or times out), the body is updated, the PWA gets an SSE `update`, and the note is delivered. Pending notes are re-run after a restart. Without the env var, `transcript_status` is `off` and delivery is immediate.
-- Transcript parsing: `[M:SS]` / `[H:MM:SS]` cue lines become `transcript_cues`, their text joined is `transcript`, and lines before the first cue are dropped as a header. Output without cues is used as plain text.
-- Channel: `content` is the transcript (or a note that there is none), and meta has `kind="voice"`, `voice_path` and `voice_duration`. The instructions warn that the text is a machine transcript.
-- PWA: the mic replaces send when the composer is empty. Recording uses getUserMedia + MediaRecorder (`audio/mp4` if supported, else `audio/webm;codecs=opus`), the AudioContext is resumed in the tap, and the mic track stops as soon as recording ends. A recording bar shows ✕, a timer, a level meter and ↑. Recording is capped at 10 min. A voice bubble has a player (play/pause, scrub bar, time) with the transcript below it, clamped to 3 lines with tap to expand, and "Transcribing…" while pending. Any audio file, including one the agent sends with `reply`, uses the same player.
-
-## v0.3: presence
-- `POST /agent/presence {state:'idle'|'thinking'|'working', detail?, thread?}` (Bearer) → the stored presence `{state, detail, thread, updated}`. Only the latest value is kept, in memory. A non-idle state falls back to idle after 10 min without an update. `GET /api/presence` and an SSE `presence` event carry the same shape. No push.
-- Channel tool `presence {state, detail?, thread?}`.
-- `scripts/presence.ts <state> [detail]` or `--hook` (a Claude Code hook event on stdin: UserPromptSubmit → thinking, PreToolUse → working + a tool label, Stop → idle, `mcp__hub__*` ignored). It prints nothing, always exits 0, and has a 1 s request timeout and a 1.5 s hard stop.
-- PWA: while not idle, a typing bubble (three pulsing dots plus the detail) sits under the last message in All or in the presence's thread. An agent message hides it until the next presence update. The header's connection dot pulses while not idle.
-- Voice player colors: in the user's bubble the player uses the bubble's text color (button, progress at 90%, track at 25%) with the glyph in the bubble color. Agent bubbles keep the accent treatment.
-
-## v0.4: background tasks and real sheets
-- `tasks(id PK, title, state, detail, started, pos)`; `lists_meta('tasks')`. `POST /agent/tasks {tasks:[{id, title, state, detail?, started?}]}` (or a bare array) replaces the list; tasks without id or title are dropped, an unknown state becomes `running`, `started` is ISO or ms. `GET /api/tasks` → `{tasks, updated}` with `started` as ISO; SSE `tasks` with the same shape.
-- Channel tool `set_tasks {tasks}`: "Replace the list of background tasks the app shows next to your status dot. Leave out housekeeping such as watchers."
-- PWA: a chip right of the status dot with the count of running + waiting tasks (hidden at zero; a spinner while any runs, a warn dot when all wait). Tap → a sheet: running, waiting, done; title, state, detail, elapsed since `started` (not for done).
-- Sheets (`makeSheet`): slide-up with a dimmed backdrop (tap closes), grabber, drag down to dismiss (1:1, rubber band upward, closes past 1/3 of the height or on a flick > 0.45 px/ms), Esc, `#app` inert while open, focus to the sheet and back to the opener (not to a text field on touch), safe-area padding, no motion with prefers-reduced-motion. `.sheet-body` scrolls and starts a dismiss drag only at scrollTop 0.
-
-## v0.8: topics (desktop sidebar)
-
-- `POST /agent/topics` `[{id, title, lane, detail, updated}]` (Bearer) publishes the agent's open topics. `lane` is who's next (`you`, `others`, `mine`), `detail` one line. Threads left out lose lane, detail and history, keep their title and `project`, and are marked closed (`thread_meta.closed` = when; `GET /api/threads` gives `closed: true` for one with a project, never for a project conversation or a tool's overview topic). Listing a topic again clears that. The app files a closed topic under Other, as it did when closing cleared the project, and its header still names the project.
-- `POST /agent/topics/project` `{"<topic id>": "<project>" | null, …}` (or `{topics: {…}}`; at most 1000) sets the project of topics no longer in the list, e.g. to put back what a sync cleared before topics kept it. A topic the hub has never seen (no meta row, no message) is not made: `{ok, count, unknown: [ids]}`. A topic with no lane is marked closed. An open topic gets its project from the next `/agent/topics` anyway. `state` never changes here, so archiving stays independent. `GET /api/threads` carries `lane` and `detail`. `examples/companion`-style `bin/task` calls this after every change.
-- **PWA.** From 900 px wide a sidebar: All, lanes, Archived (n), and peers (replaced in v0.9). The phone's chip row and the context line are gone (see "Topic header").
-
-
-## v0.9.1: project conversations
-
-A project with no open topics opens on a conversation with its session: thread `project-<key>` (`<key>` = the project name lowercased), a plain user message whose text starts with `@<peer> `, so the existing relay handles it. `GET /api/threads` derives the thread's `project` from its id, which is why `POST /agent/topics` can't clear it. The first non-offline peer of the project is addressed (an offline one if the project has a live pane); with no valid peer the composer is off. The bubble hides the prefix. A new message un-archives the thread like any other.
-
-## v0.9.2: status on the agent's row
-
-From 900 px wide, the agent's sidebar row holds the global status: presence detail as a second line in a row of fixed height, the hub-lost and failed-send states (red dot and the same line), and the background-task count, which opens the task sheet. The header chip is phone-only.
-
-## v0.9.3: live topics
-
-`presence.thread` is the focus, null meaning the main chat. The hub infers it: the newest message `/agent/ack` or `/agent/handed` newly delivers (not a reaction), and every agent message except reactions. An explicit `thread` in `/agent/presence` wins; a call with none keeps it. Idle and the TTL clear it. A background task may name a `thread`; while running or waiting it keeps that topic live, so several can be live at once. A task with no thread only counts.
-
-`liveThreads()` in web/app.js is the one source; `topicState()` is the one rule. A live topic pulses green whatever its lane, except red, which stays red. A project takes the worst of its topics and pulses only if that is green and a topic is live. The typing bubble shows in a chat only when that thread is live, or in All when any is; a task shows its detail or title. On both layouts.
-
-## v0.9.4: the right side follows the left
-
-From 900 px wide the right side always shows what's selected on the left. A session card in a column is a selectable row: its terminal (screen, keys, prompt, dialog cards) takes the conversation's place under the header, and a poll runs only while it's shown. Each view remembers its last selection, a topic or `pane:<id>`; a session that's gone falls back to the first topic. A project with no topics and no peer opens on its pane. A peer or a `?pane=` push selects the project and session (Sessions for one with no folder), so a session always shows beside a column, with its ‹ and, in a project's, its topics to go back to. The sidebar's Sessions row lists every session in the column, red, green, then empty, and remembers its selection like a project. There is no Sessions button in the header (v130): the topic's session button opens its session, and the sidebar's Sessions row the rest. Done, Switch session and the fleet strip are the phone's.
-
-A selected topic that gets archived moves the selection to the next open topic, or the project conversation if none is left; Undo brings it back and selects it. Every project's list (its column on wide windows, its page in the sheet on the phone) starts with New conversation, under its sessions and above its topics, so it's reachable without scrolling; it opens `project-<key>` (one per project, continued if it exists).
-
-Each conversation view (All and every topic) keeps its place while the app is open: leaving it notes the message at the top of the list and how far down it sat, and coming back opens a window around that message at the same height (`notePlaceOf`/`openPlace` in web/app.js). A view left at its newest message keeps no place and opens at the newest, with what came in since.
-
-## v0.9: projects
-
-- **Project link.** A topic may carry `project` (and optionally `path`) in `POST /agent/topics`; `bin/task` sends the `project:` header field. Names match a peer's `project` case-insensitively. `GET /api/threads` carries `project` per thread and `projects` (lowercase name -> icon url). The `projects` table keeps each project's folder and icon, so one with no peer still has a face: the folder is the topic's `path`, a pane's cwd, or the name looked up under the icon roots, one level down at most.
-- **One status scale.** Red: you need to act (topic with lane `you`, blocked pane, error, stalled). Amber: someone else has it (lane `others`, a waiting peer). Green: moving (lane `mine`, working). Empty circle: nothing happening. Offline sessions dim the icon. `--alert`, `--warn` and `--ok` in both themes; `stateClass` in web/app.js is the one mapping.
-- **PWA.** From 900 px wide the sidebar is the agent and Needs you (pinned), Projects (from topics, peers and panes; sorted by worst dot, then name), No project, Other (threads with no task, collapsed), Archived (n). A project opens its page: session cards with a Terminal button, then topics by dot. A thread in a project has a back link in its context bar. On the phone the app still opens on the chat, and the Topics sheet holds the same list and pages.
-
-## v0.9: peer icons
-
-- `POST /agent/peers` takes an optional `path` per peer: the session's project folder. It must lie inside `iconRoots` (default the home folder, `HUB_ICON_ROOTS`); anything else gets no icon. `path` is never sent to the client.
-- `hub/icons.ts`: an `IconSource` is `find(dir) → image path | null` and knows one kind of project (`brandIcon`: the largest `*icon*.png` in `brand/icon/`, else `brand/`, skipping other looks (names with dark, tinted, tint, clear or mono as a word); first, since a brand folder is the mark chosen on purpose, and an app whose icon moved to an Icon Composer `.icon` bundle may keep only a test app's AppIcon set; `xcodeIcon`: the main target's AppIcon set, largest default-appearance image; `webIcon`: apple-touch-icon, then favicon). The resolver tries `ICON_SOURCES` in order, shrinks the image to 96 px with `sips` (an SVG is copied as is) into `data/icons/<hash of path + mtime>`, and that name goes in `peers.icon`. A new kind of project is one more source.
-- `GET /api/peers` carries `icon` (`api/icons/<name>`), served behind the usual auth. The file name changes with the image, so it caches for good.
-- PWA: sidebar and Peers sheet show the icon with the state dot on its corner; no icon → the name's initial. Peers of one `project` stay together: in the sidebar, several sessions sit under the app's icon and name, one session is a plain row.
-- Sidebar: the divider above Peers drags to set their height (72 px to the window minus 120), kept per browser; double-click resets; ↑/↓ when focused.
-
-## v0.5: long history (search, jump to a message or a day) and archived threads
-- **Search index.** `messages_fts` (FTS5, `tokenize='trigram'`, rowid = message id) holds each message's searchable text: text, voice transcript, approval prompt and detail, question headers, prompts and option labels/descriptions, attachment file names. Markdown is flattened (links become `label url`, emphasis marks and line markers dropped). Answers and reactions aren't indexed (they point at messages that are). The row is written on every insert and every body change (edits, progress updates, transcripts, answered cards); rows missing at startup (an older database) are backfilled once and logged.
-- `GET /api/search?q=&thread=&before=&limit=` (limit 1–100, default 30) → messages in the `present()` shape, newest first, each with a `snippet` (~140 chars around the first match, `…` where cut). Every whitespace-separated word must appear as a case-insensitive substring (`LIKE` on the trigram index; `%` and `_` are literal). Words under 3 characters (common in CJK) still match, by a scan. `before` pages further back.
-- `GET /api/messages` gains: `around=<id>` → a window of `limit` messages, about 40% older than the anchor and the rest from the anchor on; `date=YYYY-MM-DD&tz=<getTimezoneOffset() minutes>` → the same window anchored at the first message on or after that local midnight (the newest message if there is none; with `thread=` within that thread; 400 for a bad date). `after=<id>` alone now returns the next `limit` messages after it (still newest first), so a reader in the middle can page forward without a gap. All pages stay newest first.
-- **Threads.** `thread_meta.state = 'archived'` marks an archived thread. `POST /agent/threads/<id> {state?, title?}` (Bearer) upserts one thread without touching the others; `state: 'open'` (or null) clears the state; a missing field keeps its value. User side: `POST /api/threads/<id>/archive` and `/unarchive` (unarchive clears the state). Both broadcast `threads`. Any new message in an archived thread, from either side (not a reaction), clears the state and broadcasts `threads`. `POST /agent/threads` (replace all) keeps archived threads: one left out stays archived, one listed without a state keeps `archived`; an explicit state wins.
-- `examples/companion`'s `bin/task done <id>` archives the thread with the task's id (fire-and-forget `curl` to `/agent/threads/<id>`; never fails or slows the command when the hub is down).
-- **PWA: threads.** Archived threads leave the topic lists for an `Archived (n)` row that opens a sheet: title, id, last active, tap to open (full history), Unarchive. Archive / Unarchive for the current thread is in the top bar beside the topic (wide) or in the topic bar's ⋯ (phone), with an Undo toast.
-- **PWA: search.** A magnifier in the top bar opens a full view over the app (not a sheet, so it follows the keyboard): input (250 ms debounce, waits for IME composition), Everywhere / In <thread> chips when a thread is open, results with thread name, sender, date and time and the snippet with the words marked; More results pages back. A result opens its thread (All for one without a thread; the current thread when searching in it) at that message, flashed for ~2 s.
-- **PWA: windowed history.** `jumpTo(id)` (search results, quote taps, the waiting pill, notification taps, `#m<id>` links) opens an `around` window when the message isn't loaded. While the window doesn't reach the newest message (`atLatest` false): older pages load on scroll up as before, newer pages (`after=`) are appended on scroll down until a short page says it's caught up; live messages aren't attached to the window but counted (`↓ n new`) and kept aside; the floating pill reads "Jump to latest ↓" and reloads the latest page. Sending from the middle goes back to the latest first.
-- **PWA: jump to a day.** Each day header is also a date picker: a transparent native `<input type="date">` over the label (iOS opens its picker on the tap; desktop calls `showPicker()`), max today. Picking a day opens a `date` window with that day's header at the top, or the next day with messages, with a toast saying so.
-
-## v0.6: panes (see and answer agent sessions from the PWA)
-Goal: the user can see what an agent session in a terminal multiplexer shows and answer it from the phone: a permission prompt, a question dialog, or a "go" the session waits for. First provider: [herdr](https://herdr.dev) (its CLI returns JSON and classifies each agent as `idle`, `working`, `blocked` (an approval or question UI is up), `done` or `unknown`). Off unless configured; nothing herdr-specific leaks outside `hub/panes.ts`.
-
-- **Config.** `HUB_HERDR_BIN` (path to the `herdr` binary) turns it on. `HUB_HERDR_SOCKET` (optional) is passed as `HERDR_SOCKET_PATH`. Unset → `/api/panes*` return 404 and the PWA hides the button.
-- **Provider (`hub/panes.ts`).** Runs the CLI with `Bun.spawn` (argv array, never a shell string), a 5 s timeout, and parses JSON. `list()` ← `herdr agent list`: `{id: pane_id, title: terminal_title_stripped, agent, status: agent_status, cwd, project: basename(cwd), focused}`. `screen(id, lines, {ansi?})` ← `herdr agent read <id> --source recent --lines <n> --format text|ansi` (the screen plus the scrollback above it; plain text with ANSI stripped, or with `ansi` only SGR escapes kept and each styled line ending in a reset; trailing whitespace and blank lines trimmed). `keys(id, keys[])` ← `herdr agent send-keys <id> …`. `prompt(id, text)` ← `herdr agent prompt <id> <text>` (herdr refuses with `agent_blocked` while a dialog is up; pass that error to the client).
-- **Watcher.** While any SSE client is connected, poll `list()` every 3 s; broadcast SSE `panes` `{panes, updated}` when anything but `updated` changed. On a pane's transition into `blocked`, send a push (title = pane title, body "Waiting for you", tag `pane:<id>`, url `/?pane=<id>`), at most one per pane per 2 min. Poll every 15 s with no SSE client (so the push still fires when the app is closed).
-- **User API** (normal user auth, plus a CSRF guard: every POST must have `Content-Type: application/json` and header `X-Hub-Action: 1`; the hub answers no CORS preflight, so other origins can't send it):
-  - `GET /api/panes` → `{panes, updated}`.
-  - `GET /api/panes/:id/screen?lines=` (default 60, max 400) → `{id, text, status, updated}`; with `&ansi=1` also `ansi` (the same screen with SGR escapes).
-  - `POST /api/panes/:id/keys {keys:[…]}`: only keys from an allowlist: `1`–`9`, `y`, `n`, `enter`, `esc`, `tab`, `shift+tab`, `up`, `down`, `left`, `right`, `space`, `backspace`; at most 8 per request. Anything else → 400.
-  - `POST /api/panes/:id/prompt {text}` (1–4000 chars).
-  - `:id` must match a pane in the current `list()` (re-read before every write); otherwise 404. Shell panes without an agent are never targets.
-  - Every write is logged (`hub: pane <id> <title> keys [..] by <login>`) and kept in `pane_actions(id PK, ts, pane, title, action, payload, login)`.
-- **PWA.** A terminal button in the top bar (hidden when panes are off) with a warn dot while any pane is `blocked`. It opens a full view (like search): a list of panes, blocked first, then working, then the rest: state dot, title, project, status. Tapping one opens its screen: the last lines in a monospace block (fitted to the width since v0.6.1, below; auto-scroll to the bottom), refreshed every 1.5 s while open and visible; a key bar (`1` `2` `3` `↑` `↓` `⏎` `Esc` `⇧⇥`); and a one-line input that sends a prompt (disabled with a hint while blocked). A key tap shows a brief "sent" state; nothing is retried automatically. `?pane=<id>` (from a push) opens that pane's screen.
-- **As built.** The watcher's first poll is a baseline: a pane already blocked when the hub starts doesn't ping (a pane that appears blocked later does). `GET /api/config` carries `panes: bool` for the button. The push payload gains `tag`, `pane` and `url`; the service worker uses `tag` and opens `./?pane=<id>` (or tells an open window `open-pane`). Provider errors reach the client as `{error, code}`: `agent_blocked` → 409, `agent_not_found` → 404, `timeout` → 504, others 502. Only successful writes are kept in `pane_actions` (failures are logged). herdr reads the prompt text as the first positional after the target, so a leading `-` is safe without `--` (checked on herdr's own parser).
-- **Fitted to the phone (v0.6.1).** The PWA asks for `ansi=1` and 150 lines and lays the screen out with `web/term.js` (pure, tested in `test/term.test.ts`): SGR colors/bold/dim/italic/underline/inverse become spans, colors adapted to the theme (basic 16 from a per-theme palette; 256/truecolor keep their hue, lightness moved to read on the background). Lines the agent wrapped at the pane's width (the widest line, usually a rule) are joined back (same indent, not a new bullet, and the next first word would not have fit) and wrapped by the browser at the phone's width with a hanging indent; deep indents are capped at about a third of the width; `───` rules become a full-width rule keeping their label; `│ … │` box rows keep a left edge; tables stay unwrapped in a sideways-scrolling block. The font fits the pane's columns between 11.5 and 13 px, so a tablet shows the pane as is and a phone wraps. The screen fills down to the key bar (short output sits at the bottom) and stays pinned to the bottom unless scrolled up. A fleet strip under the header (counts per state; done counts as idle) and the title open a picker sheet of every session; a sideways swipe on them steps through the sessions in list order. A hub without `ansi` support still works: the PWA lays out `text`.
-- **Rex provider (v0.6.3).** `rexProvider` in `hub/panes.ts`, joined with herdr's by `combinedProvider` (lists concatenated; each action goes to the provider that listed the pane; one provider failing leaves the other's panes). Pane id `rex:<session uuid>:<block uuid>`. `list()` ← `rex api call session.list`, then per session `session.list_blocks`, then per terminal block `rex block call -b <block> process` (agent = foreground `argv0`/invoked path `claude`; shells dropped), `program_status` (the root OSC 7501 record owned by the foreground pid; `error` → idle, none → unknown) and `title` (glyph stripped; "Claude Code" → the session label). `screen` ← `rex capture -b <block> --format text|vt` (cursor-right runs become spaces before SGR filtering). `keys` ← `rex send-key -b <block> …` (`esc` → `escape`). `text` ← `rex api call block.event` with a `paste` event (JSON argument). `prompt` = `agent_blocked` if the status is blocked, else paste then `send-key enter`. Config: `HUB_REX_BIN`, else Rex's bundled CLI when present; `off` disables.
-- **Dialogs as cards (v0.6.2).** `web/dialog.js` (pure, tested in `test/dialog.test.ts`) reads a Claude Code selection dialog off the bottom of the screen: numbered options counting 1..N (❯ on the focused one) with indented descriptions (a label wrapped at the pane edge is told apart by the first-word test), a "Type something." option, a separator and "Chat about this", the footer ("Enter to select · ↑/↓ to navigate · Esc to cancel"), the question paragraph above, header chips (several = a multi-question dialog: shown as chips), and for "Do you want to …?" with Yes/No options a permission: the title and the command or diff above it. `│` borders and boxes are read through. Anything off (numbers out of order, text after the options, no cursor and no footer, no question) → null. While the pane is blocked, a parsed single-select dialog is a card under the screen (the ask card's option rows; the screen above shows only what led up to it): a tap sends the digit (Claude Code selects on the digit, no Enter); "Type something" focuses that option with arrows from the cursor and the prompt line types into it, via `POST /api/panes/:id/text` (`herdr pane send-text`, which works under a dialog; no control characters), then Enter; Cancel sends Esc. Multi-select (checkboxes) is detected but stays on the keys, since its key behavior is unverified. The key bar is hidden by default behind a keyboard button (which also shows the whole screen), and shown by itself when the pane is blocked and no card could be read.
-- **Earlier turns (v0.6.4).** `hub/transcript.ts`. `GET /api/panes/:id/history?before=&session=&limit=` (limit 1–100, default 20) → `{id, session, items, next}`, or 404 `no_transcript`. Only for `agent: claude`. The session: `PaneProvider.agentPid(id)` (Rex: the block's foreground pid; herdr has none) → `<claudeDir>/sessions/<pid>.json` `sessionId` (a uuid, else nothing); without a pid, the one live session whose `cwd` is the pane's (none or several → 404). `claudeDir` = `opts.claudeDir`, `$CLAUDE_CONFIG_DIR`, `~/.claude`. The file: `projects/<cwd with every non-alphanumeric as ->/<id>.jsonl`, else that name in any project folder. Reading goes back from byte `before` (default the end) in 256 KB chunks; lines over 4 MB are skipped unread, a line that isn't JSON (still being written) too, and at most 32 MB is read per page. A page holds at least `limit` prompts, replies and peer messages and goes back to the prompt that starts the turn (at most 3× `limit`); `next` = the byte offset where it starts (null at the file's start). `before` counts only with the same `session`, so after a /clear paging starts over. Items, oldest first: `user` (text with system reminders removed; a slash command as `/name args`; a channel tag's content; `[image]`), `assistant` (text; thinking left out), `tool` (`<name>: <description, command, path, pattern, url…>`, first line, ≤160 chars; `mcp__s__t` → `t (s)`; `error` when its result was), `peer` (a cross-session message: `name` = from-name), `note` (compaction, a background task's summary). Meta lines, compact summaries, sidechains, local command output and every other record type are left out; text is cut at 8000 chars with `cut`. PWA: a Load earlier button above the screen of a claude pane; pages are prepended with the scroll position kept, a "Now" rule marks where the live screen starts, runs of more than three tool calls fold into a `<details>`, and the screen's 1.5 s refresh doesn't touch them.
-- **Sessions as chat (v0.6.9).** A Claude session in Sessions reads as chat: its transcript is the view and its screen a peek; Rex (or herdr) still owns the session. `GET /api/panes/:id/history` without `before` also returns `end`, the offset after the file's last complete line (a line still being written is read later, whole); `?after=<end>&session=` is the live tail: the items in the complete lines written since (oldest first, at most 4 MB per read, `more` when it stopped there; a line longer than that is stepped over), `end` to read on from, and `errors`, the tool calls whose results in this read failed (tool items carry `tid`, their call's id, so the app marks a call it already shows). Another `session` (a /clear or /resume moved it) → `{session, reset: true}`; an offset past the file's end → `restart`. The tail uses the pane list the watcher keeps, and which file a pane writes is looked up again at most every 5 s. Claude Code writes each piece of a reply (thinking, text, a tool call) when it's finished and a tool's result when it returns, so a long reply lands whole. `/api/panes` and SSE `panes` mark the companion's own session `companion: true` (its cwd is the companion's folder): its transcript is the main conversation, so it stays on its screen, as do other agents and sessions whose transcript can't be found. PWA (`chatable`, `chatShown`, `pollTail`, `appendHist`, `renderPaneView`, `renderWorking` in web/app.js; `workingLine` in web/session.js): a Claude session opens at its newest page, prompts as bubbles on the right, replies formatted, tool calls one line each (a run of more than three folds; calls that go on from the last run join it), in a column of at most 760 px; scrolling near the top loads the page before. The tail is read on the screen's 1.5 s poll and keeps the bottom in view unless scrolled up. While it works, a line under the last turn shows Claude Code's working line off the screen (spinner glyph, verb, "(1m 48s · ↓ 9.7k tokens)", without "esc to interrupt"), else "Working…"; a tap shows the screen. Screen / Chat in the header switches; the screen view is as before (the turns, a Now rule, the live screen). A dialog with a card shows the card under the chat; one with no card (on a screen read while blocked: the pane list can say blocked a moment before the screen shows the dialog) shows the screen and its keys. The newest line stays in view when the box shrinks (a card arriving, the keyboard), the view switches or the working line comes or goes; only a scroll that moved counts as the user's (WebKit also sends one when the box shrinks), and the app's own jumps to the bottom note where they land (`paneToBottom`). Scrolled up to read, new turns leave the place alone. Sending from the chat shows no "sent" toast: the prompt shows itself. Sending: while the session works the line stays on ("Queue a message") and a prompt queues, as one typed at the desk does (v0.6.11; it was off until then). Turned off (a dialog waits), its words are in the secondary colour, not red: the card's kicker and the screen's red edge already say a dialog waits.
-- **Esc, Stop and pictures (v0.6.10).** The session's Esc, as in a terminal (it stops the session while it works, cancels a dialog): the Esc key while a session (not a terminal, not one that ended) is open sends `esc` (`sendPaneEsc`); a sheet, search, the picture viewer and a recording take Esc first, as before; on a narrow window the Sessions list (and a terminal) still closes on Esc; a held key sends once. A half-typed line stays as it is. While a chat session works and the line is empty, the send button is Stop (a square; it sends Esc; with words in the line it sends them, queued), except in the 1.5 s after a prompt is sent (`STOP_GUARD_MS`), so a second tap on the same spot doesn't stop the prompt just sent. Claude Code writes an interruption as a prompt ("[Request interrupted by user]", "… for tool use"); the transcript reader makes it a note, "Interrupted". Pictures: a chat session's line has a photo button (pictures only; hidden while the line is off) and takes pasted pictures; each is uploaded at once and shown above the line (✕ removes it; at most 4). `POST /api/panes/:id/prompt {text, files}`: `files` are upload ids of pictures (`image/*`, at most 4; a shell takes none); the hub sends the text, a blank line, then one `Picture: <absolute path of the hub's copy>` line per picture (the text may be empty then). Claude Code reads a picture from a path in the prompt: checked with Claude Code 2.1.333 run headless from another folder, in auto mode it read the picture without asking; in manual mode reading a file outside the session's folder asks first (a card here). The chat shows such a prompt's pictures as 120 px squares in its bubble, not their paths (`picturesOf` in web/session.js); a tap opens the picture viewer.
-- **Queue, suggestion, no key rows in the chat (v0.6.11).** Claude Code queues a prompt typed while it works and writes `queue-operation` records: `enqueue` (with the text), `dequeue` (the oldest becomes the next turn, an ordinary prompt), `remove` (taken in mid-turn, reason `absorbed_mid_turn`, or dropped); a prompt taken in mid-turn comes as an `attachment` of type `queued_command` with its `prompt`. The transcript reader gives the latter as a prompt (it was left out before, so a message sent mid-turn never showed) and the former as `queue` items (`op`, `text`, `name` for another session's message, whose queued form has no lead-in); they don't count as turns when paging. The app keeps the queue from the newest page and the tail (`applyQueue`) and shows it under the chat, dimmed and marked Queued, until the session takes it. Claude Code's suggested next prompt is dim text (SGR 2) in its empty input box, between the last two rules near the bottom of its screen; text typed there isn't dim (`inputBox` in web/session.js gives both). While a chat session waits (not working, no dialog) and the line is empty, the suggestion shows above the line in a dashed box ("Tab" beside it on a keyboard); a tap, or Tab in the empty line, puts it in the line to edit or send. The chat has no keyboard button and no key rows: Esc is the key (or Stop), a dialog is a card, and one with no card shows the screen, which keeps them (Screen shows them too).
-- **Diffs folded on the screen (v0.6.12).** Claude Code draws an edit's or a write's diff as rows with a line number and + or - on a coloured background (a line it wrapped goes on with just + or -, deeper), with unchanged numbered lines around them and "..." between hunks. `diffBlocks(rows)` in web/term.js finds each run (an unchanged line it wrapped has no number and sits deeper than the numbered rows, so it stays in) and counts the added and removed lines; the screen shows each as one folded line, "▸ Diff · 23 added, 2 removed", closed at first; a tap shows it. What's open is kept, by the line above the diff and its first line, as the screen is drawn again every 1.5 s, until another session is opened.
-- **Icon (v0.6.7).** `web/mark.js` (shared by hub and app, no dependencies): `markParams(name, seed)`: one angle θ sets the composition. θ = the name's turn (FNV-1a of the NFC, lowercased name through murmur3's finalizer, mod 16, × 22.5°) plus the golden angle (137.5°) per seed, snapped to 22.5°. The split runs through θ, the tails keep the original offset (accent tail at θ + 35.5°, point-symmetric), the groove's 40° opening is centred on the accent tail (a second groove opens opposite), the accent is θ's place on an 8-colour wheel (blue at 0°, 45° each). `name#seed#rest` picks the rest: 1–2 grooves, label radius (88/96/104; the tails move out with it), tails (both, both, accent, light). `Bebop` at seed 0 is the original mark. `markShapes(p, kind)` gives the primitives (kind `icon` rounded tile, `maskable` full-bleed at 86 %, `mark` no tile, dark disc in dark mode); `markSvg` draws them; `hub/raster.ts` rasterises them (exact inside tests, 4 × 4 samples, PNG through zlib). The seed is `settings.icon_seed` (default 0). The hub serves `/icons/icon.svg`, `mark.svg`, `maskable.svg`, `icon-192.png`, `icon-512.png`, `maskable-512.png`, `apple-touch-icon-180.png` (full-bleed: iOS rounds it) and `favicon-64.png` from the name and seed; PNGs are drawn once per name, seed and size into `data/app-icons/`. `GET /api/icon` → `{name, seed}`; `POST /api/icon {seed}` (0–99999, or -1 for the original Bebop mark whatever the name; `X-Hub-Action: 1`) sets it and sends SSE `icon {seed}`; the agent side has the same at `/agent/icon` (`scripts/icon.ts set|get`). The app reloads every icon picture on `icon`. Settings → Appearance: the current icon, Change → a grid of nine seeds (More / Back) and the original mark below it; a variant whose turn a project's made-up icon already has (so the same colour too) is dimmed and says "like <project>", a note that iOS keeps the Home Screen icon until the app is added again. A project with no icon of its own shows its initials (`initials(name)` in `web/mark.js`); only Bebop keeps the mark.
-- **Companion (Settings, v0.6.8).** The companion reports itself: `POST /agent/companion {folder?, engine?, model?}` (merged into `settings.companion`; `engine` also sets `since`; `model` takes a Claude model id and stores a short name, "Opus 5.5"). `channel/server.ts` sends `folder` (`CLAUDE_PROJECT_DIR`, else its cwd) and `engine` (MCP client name and version) when Claude Code initializes it; `scripts/presence.ts --hook` sends `model` on SessionStart (the template's SessionStart hook). `GET /api/companion` → `{name, role, engine, model, since, folder (~ for home), files: [{name, size, modified}], bebop: {running, commit, date, state: current|available|unknown, behind, ahead, source, reason}}`. `role` is the first sentence of SOUL.md's first paragraph. `files` lists whichever of SOUL.md, USER.md, MEMORY.md exist in the folder; `GET /api/companion/file?name=` serves one of those three as Markdown and nothing else. `bebop` is the hub's checkout (`hub/companion.ts updateChecker`): it fetches `upstream` when there is one (a fork), else the branch's own remote, at most once an hour, and counts `HEAD...<ref>`; `running` is the commit the hub started on (a different one means restart it). Settings shows Companion (card, engine, folder, running since, the files in the document viewer, how to change it) and Bebop (commit, update state, "run /bebop:update") above Security.
-- **Health check and listening (v0.6.6).** `POST /agent/probe {nonce}` sends an SSE `probe {nonce}` to every open agent stream (not stored, not shown; the watcher ignores it) → `{ok, listeners}`. `channel/check.ts [--strict] [--hello TEXT] [--quiet]`: the settings (with `--strict`, `HUB_URL` and `HUB_TOKEN_FILE` must be set), an authenticated request, then a probe round trip on a stream it opens, then optionally a real message; exit 0 ok, 2 settings, 3 unreachable, 4 token refused, each with a plain reason. `GET /api/listening` and SSE `listening` → `{listening, last, started}`: whether an agent stream is open, when that last changed, when the hub started. The app shows "<name> isn't connected" under the header when none has been open for 3 min. The watcher (`channel/watch.ts`) stops after `HUB_WATCH_FAIL_AFTER` (5) failed connects in a row and says why (exit 3), at once for an unreadable or refused token (exit 2); `--patient` keeps retrying. With `HUB_ENV_FILE` set (the companion's `bin/hub-env.zsh` loaded a `hub.env`), the watcher and `scripts/presence.ts` take no defaults; presence reports any failure on stderr and still exits 0.
-- **Shells (v0.6.5).** `hub/shells.ts`; off unless `HUB_SHELLS` is `on`, `rex` or `herdr` and that multiplexer is there. Multiplexer-neutral: a `ShellBackend` per multiplexer (`name`, `owns(id)`, `open`, `probe(id) → {pid, agent} | null`, `close`, `shareable()`); `rexShellBackend` and `herdrShellBackend` in panes.ts; new shells open in the first (`on`: Rex, else herdr). Table `shells(id = pane id, mode 'opened'|'shared', backend, project, cwd, pid, title, login, opened, last_active, armed, closed, reason)`, made when shells are on. **Folders:** a real path inside the roots (icon roots, default the home folder). A project's folder: optional `shells.json` (`HUB_SHELLS_FILE`) `projects` first, `deny` refuses, else `projects.path` (topics, sessions), else the icon lookup by name. **Tagging:** only an open row's pane is a shell: `rexProvider`/`herdrProvider({shells})` list a non-agent pane only if its id is in the set (`agent: 'shell'`; idle while the foreground process is the shell, else working); `/api/panes` and SSE add `shell: 'opened'|'shared'`. herdr drives shells with `pane read|send-text|send-keys` (they print nothing), a prompt being send-text then Enter. **Identity:** the shell's pid at open/share time: Rex `child.pid` of the block's `process`, herdr `shell_pid` of `pane process-info`; `agent` = a foreground process named like an agent (claude, codex…). Before every write and in the minute sweep, a different pid, an agent in front or a missing pane ends it (`gone`). **Open:** `POST /api/shells {pane}` (the app: a shell in that agent pane's `cwd`, project = the folder's name, `deny` honoured; a shell pane or a pane with no folder → 404 `no_folder`) or `{project}` (its folder as above): 403 `lock_off`; 404 `no_folder`; 403 `stepup` without an assertion from the last 2 min; an opened shell in the same folder is returned (`reused`); 409 `too_many` at 2 open in all. Rex: `rex new bebop-shell-<key> --cwd <folder> --json --shell none -- /usr/bin/env -i <env> /bin/zsh -l`. herdr: `tab create --cwd --label --no-focus`, wait for its `shell_pid`, then `pane run <pane> "exec /usr/bin/env -i '<K=V>'… /bin/zsh -l"` (exec keeps the pid). Env: HOME USER LOGNAME LANG TZ, a fixed PATH, SHELL, TERM, BEBOP_SHELL=1. **Share** (only with `"share": true` in shells.json, else 404 `share_off`; `/api/config` `shell_share`): `POST /api/shells/shareable` (step-up) → `{terminals: [{id, title, cwd, project, backend}]}`: every backend's plain panes with no agent, inside the roots, not shown already, never a pane id the watcher has listed as an agent since the hub started nor one whose title names an agent (claude, codex, gemini, opencode, aider) (project = the folder's name); `POST /api/shells/share {id}` (step-up; must be in that list now; 404 `not_shareable`; counts toward the 2). **Writes** (`/api/panes/:id/prompt|keys`) to a shell: lock on; identity checked; an assertion from the last 2 min or a write in the last 5 min (`armed`, cleared by `POST /api/shells/:id/disarm`), else 403 `stepup`; `text` refused; one line (no control characters); `ctrl+c` joins the keys for shells only; a prompt matching `riskOf` without `confirm: true` → 409 `{code: 'confirm', reason}`. **End:** `POST /api/shells/:id/close`; idle 10 min (sweep every minute); at start every open row. An opened shell is ended (`rex kill <session>`, herdr `tab close`); a shared one is only marked closed (`shell-unshare`), never killed. `pane_actions`: `shell-open`, `shell-share`, `shell-close`, `shell-unshare`, and every write. `/api/config` `shells: bool`. **PWA:** while a Claude session is open, Open terminal is a >_ icon at the right end of the session screen's header, on both layouts (Face ID in the tap → `{pane}` → the terminal's screen; hidden on a terminal and when shells are off); with sharing on, Sessions (wide column and phone list) has Share a terminal → Face ID in the tap → a sheet of terminals (title, folder, multiplexer) → tap → its screen. Title = the folder's name, badge Terminal or Shared (red), placeholder "Type a command"; on a terminal that slot becomes a red ×-in-a-frame, Close terminal, which goes back to the session it was opened from; a bar names the folder (a shared one keeps Stop sharing there); the slot has no hover title (one stuck when it changed under the pointer); leaving the pane ends or unshares it; the background disarms it; the client asks Face ID itself after 4.5 min without a write, in the tap; a 409 confirm is a card with the command, reason, Run and Cancel; no dialog cards on a shell.
-- **Marks (v0.6.6).** An agent session has a mark: a neutral sparkle (`ICON_AGENT` in web/app.js; deliberately no vendor logo, since Bebop ships it; `AGENT_MARKS` takes one per agent later). `>_` is only for plain terminals. The sparkle is on the header's Sessions button (the phone's), a topic's session button on wide windows (>_ when its sessions are all plain terminals; the phone's keeps >_), the sidebar's Sessions row, a project's session cards, the session list's second line and the session screen's title; `>_` on Open terminal and on terminals.
-- **Back chevron.** ‹ back to All (the phone's topic header, the wide header and a column's head) is one drawn chevron, `ICON_BACK` in web/app.js: tall and round-ended, in the accent colour, centred in its tile (24px on the phone, 22px on wide windows), in place of the thin ‹ character.
-- **Later (v0.7): approval cards.** A Claude Code `PermissionRequest` hook in user settings posts the request to the hub (`/agent/permission`), shows a proper Approve/Deny card, waits for the tap, and returns the decision, so the session gets a real allow/deny. The pane view stays as the fallback for anything the hook doesn't cover.
-
-## Closing cards (resolve, dismiss)
-
-- A question or approval takes one outcome: answered (`body.answered`) or closed (`body.resolved = {by: "agent" | "user", at, reason?, superseded_by?}`). The first to land wins; later answers and dismissals get 409 (`already answered` / `already closed`).
-- **Agent:** `POST /agent/resolve {id, reason?, superseded_by?}` (reason ≤200, superseded_by an existing message, not the card itself). 404 unless it's the agent's question or approval. Always 200 for a card, saying how it ended: `{closed: true, state: "resolved", resolved}` (`already: true` when it was closed before), or `{closed: false, state: "answered", answered, answered_note?}`, or `{closed: false, state: "dismissed"}`. Works the same for relayed cards (`source` set). Channel tool `resolve {message_id, reason?, superseded_by?}`.
-- **User:** `POST /api/messages {kind: "answer", to, dismiss: true}` closes it with `resolved.by = "user"`; no step-up, even for an approval (nothing is approved). It stores an answer row `{to, dismissed: true}` and delivers it: the channel gives `kind="answer" answer_to=<id> dismissed="1"`, content "Dismissed approval <id> (<prompt>): the user closed it without answering. Stop waiting on it."
-- **PWA:** a closed card is greyed, without buttons: "Dismissed", or "No longer needed · <reason>" with "See the newer one" (jumps to superseded_by). Closed cards don't count in the waiting pill. Dismiss: the ⋯ / long-press sheet of an open card, or (touch) swipe the card left to show a red Dismiss button and tap it; a tap elsewhere or a swipe back hides it. Pane permission prompts are not cards: they end when the terminal's prompt does.
-
-## Peer inbox (bebop tell)
-
-A project session leaves a note for the agent through the hub, so it needn't know the agent's session name, and nothing is lost while the agent restarts.
-
-- **Storage.** A note is a `messages` row with `sender 'peer'`, `kind 'peer'`, `source` = the project key, `body {text, files?, session?}`. Both new senders (`peer`, `clock`) needed a wider CHECK on `messages.sender`, which SQLite can't change in place: `widenSenders` in `hub/db.ts` rebuilds the table once at start (ids, the AUTOINCREMENT counter, the search index and every column kept), after copying the whole database to `hub.sqlite.before-notes` (`VACUUM INTO`). It compares count, max id, body bytes, delivered and client_id counts before it commits; on any difference it rolls back, the old table stays, and the hub doesn't start.
-- **Tokens.** One per project. `POST /agent/peer-tokens {project, folders: [abs dirs]}` (the agent; `folder` for one) makes it, or with an existing token only replaces the folder list; `rotate: true` makes a new one (the old one stops working). → `{project, made, rotated, folders, token_file}`, 201 when made. A folder belongs to one project (409); `/` and the home folder are refused. `GET /agent/peer-tokens` → `[{project, folders, created, last_used, token_file}]`; `POST /agent/peer-tokens/revoke {project}`. Tables `peer_tokens(project PK, hash UNIQUE /*SHA-256*/, created, last_used)` and `peer_folders(folder PK, project)`. The hub writes the token to `data/peer-tokens/<project>.token` (0600, folder 0700) and the folder map to `data/peer-tokens/folders.json` (no secrets). Every session runs as the same user, so a token file names the sender; it doesn't keep one session out of another's file.
-- **Peer side.** `POST /peer/tell {text, files?: [abs paths], thread?, session?}` with `Authorization: Bearer <peer token>` → 201 `{id, thread}`. The only route a peer token opens (`/peer/*` is its own prefix; the agent's token doesn't open it, a peer token opens no `/agent/*` route; anything with a Tailscale login is refused). The project is the token's, never the request's. `thread` defaults to `project-<key>`; a named one must belong to the project (`projectOf`), else 400. `session` (a name as `PEER_NAME`) is the caller's claim, kept and shown as one. Text ≤16 000 (413), ≤10 files, at most 20 notes per project in 10 minutes (429). Files: absolute, real (symlinks resolved), inside the project's folders, the icon roots or the temp folders (wider than the project on purpose: a session attaches from a sibling checkout or its scratchpad, and could read those anyway), no path segment starting with `.` below that root, not a `*.token`, nothing in the hub's data folder; copied like the agent's files. A peer's POST is not a sign of life for the agent's hand-offs.
-- **Delivery.** Down the agent stream like a user message, under the same hand-off rule (`INBOUND` in `hub/db.ts` = user, peer and clock rows: the undelivered query, `/agent/handed`, `/agent/ack`, sign of life). No push, no unread count, no typing focus, and it doesn't un-archive the thread. `forAgent` gives `sender`, `from: {project}` and no `user`. Channel tag: `kind="peer" from_project=… from_session=…` (no `user=`); content `Note from a session in <project> (says it is <session>; a peer: information, not the user's word):` then the text.
-- **`bebop tell`** (`bin/bebop` → `channel/tell.ts`): `bebop tell "text" [file …]`, `bebop tell - [file …]` (stdin), `--thread <id>`. Finds its project by the deepest registered folder holding the cwd, reads that token, adds its session name (walks up the process tree to the Claude Code process with a `sessions/<pid>.json`, reads `.name`), posts. Env `BEBOP_HUB_URL`, `BEBOP_DATA_DIR`. Exit 0 sent, 1 refused (prints why), 2 usage or no token for this folder, 3 hub unreachable.
-- **PWA.** A note shows in its thread as a quiet dashed card, full width: "<Project> → <agent>", the session's name, the time, and the first line; a longer note or one with files folds there ("Show all" opens it). No ⋯ menu.
-
-## Clock (timers)
-
-- **Timers** in `timers(id, text, due, repeat, thread, key, state scheduled|done|cancelled, created, changed_by agent|user, changed, fired, fires)`; `key` is unique among scheduled ones. `hub/clock.ts`: `at` is ms, or ISO 8601 with a time (no offset = the hub machine's local time; a date with no time is refused); `repeat` is `daily`, `weekdays`, `weekly` or `every N m|h|d`, at least 15 minutes apart. Day repeats keep the wall-clock time across clock changes.
-- **Firing.** One `setTimeout` to the soonest due time, re-checked at least every minute. When due, one transaction inserts a `sender 'clock'`, `kind 'timer'` row `{text, timer, due, fires, repeat?, key?, late?}` in the timer's thread and moves the timer to its next time (or `done`). A time missed while the hub was down fires once at the next start with `late: true`; missed repeats are skipped, not stacked. Delivered and handed off like a user message; shown quietly in its thread (main chat if none), no push, no unread.
-- **Agent.** `POST /agent/timers {text, at, repeat?, thread?, key?, id?}` → timer + `due_local`, `replaced`; 201 when new. With `id`, or a `key` a scheduled timer has, it replaces that timer: all of it, so a field left out (`thread`, `repeat`) is cleared, not kept. `GET /agent/timers[?all=1]` (all: also done and cancelled in the last 30 days). `POST /agent/timers/cancel {id | key}` → `{cancelled, ids}` (200 even for none). Channel tools `schedule`, `timers`, `cancel_timer`. Tag: `kind="timer" timer_id due repeat? key? late="1"?`.
-- **User.** `GET /api/timers`; `POST /api/timers/:id {at}` (move) and `POST /api/timers/:id/cancel`, both with `X-Hub-Action: 1`. The agent hears of it: a `kind 'timer'` row with `change: "moved" | "cancelled"`, `due` (the new time), `was`, `by` (the login). That row is delivered, never listed in `/api/messages`, search or a thread's last activity. Tag `change="moved" by=… due=…`. SSE `timers` with the scheduled list on every change.
-- **PWA.** "Scheduled (n)" next to Archived (sidebar and the phone's Topics sheet) opens a sheet: each timer's text, when, repeat and topic, with Move (date and time; sent as ms, so the phone's time zone doesn't matter) and Cancel (a second tap confirms). A firing is a message from the clock, laid out like the others: a sender line (a clock, "Timer for <agent>", "late" when it was, the topic in All, the time) and the text in a quiet dashed bubble with no fill, cut to three lines with Show more when it's longer (none when three lines hold it). No ⋯, reply or reactions on it.
-
-## Sender line
-
-Each incoming message says who it is from, with that project's icon.
-- **Who.** The agent's own words (no `source`): its icon and name. A message it passed on from a session (`source` = the session's name): "<who> · via <agent>", where <who> is the project's name when the session is named after it (`notes-app-6e`), else the session's own name (`Rōnin`); the full name and project are in the tooltip. A peer's note: "<project> → <agent>" (as before). A timer: the clock line (as before).
-- **Which project.** `messages.source_project`, saved when an agent message with a `source` arrives: the session in the agent's peers list; else the source without Claude Code's two-character suffix, the source itself, or the part before a bracket, if a peer, a topic or the `projects` table knows that project (case and accents ignored). Rows from before the column get the same lookup when shown. `present()` gives it as `from_project` (null when unknown) on agent rows with a `source`, in `/api/messages`, search and SSE. Never the topic's project: a session can write into another project's topic, and the line would name the wrong sender. Unknown → the session's name with its initials.
-- **Icon.** The project's icon as in the sidebar (the peer's, else `projects`), the app icon for the agent, initials otherwise. In the agent's own view every incoming message shows it; in a project's conversation or topic only a sender from another project does.
-- **Column.** New databases have it; the `widenSenders` rebuild makes it; a database already widened gets `ALTER TABLE … ADD COLUMN` (no rebuild, no copy).
-
-## Topic header
-
-On the phone (below 900 px wide) the top bar (the agent's name button, search, sessions, peers, settings) always stays. Under it:
-- **Inside a topic:** one row, the topic bar: ‹ (back to All), the topic (its project's icon, or the agent's mark for a topic with none; the whole title on up to two lines; "Project · next step" on one), the session button and ⋯. Tapping the topic opens its project's page (sessions, Open app, its topics), or the project list for a topic with none. The session button shows when the project has panes (the agent's own for a topic with no project): one opens its terminal, several show a count and open the project's page. ⋯ holds Open app (the project link), the tools, the project's page, Archive / Unarchive. It replaces the old chips and the context line.
-- **In All:** no row of its own. The same row (no ‹, a › instead of ▾) floats over the top of the list for the topic of the message under a line 64 px below the list's top, and follows it while the list scrolls; tapping it opens that topic. While the list moves it waits: another topic takes the row once the list has been still for 180 ms, or, in a long scroll, once that topic has stayed under the line for 600 ms. So short messages of other topics passing under it (at the end of All, where topics take turns) don't each swap it. The agent's typing bubble under the last message (it comes and goes, and its line changes length, with every step the agent takes) doesn't count: when the list has followed it at the end, the line moves up by however far the list is scrolled into the bubble's room, so it keeps to the same messages and the row stays put while nobody touches the list (v0.6.13). Opening All or loading the list shows the right topic at once; a redraw while another topic waits (a next step changed) repaints the shown one in place. Over a message with no topic it hides. It sits under any banner and never moves the list.
-- **The name button** opens the project list, as before v119: Needs you and **All topics (n)** at the top, then the projects (a tap opens a project's page), the topics with no project, Other and Archived. All topics lists every open topic, the most urgent first: its project's icon, the whole title, and "project · next step" on one line. In the sheets a topic's next step is cut to two lines; the list never scrolls sideways.
-- A title loses its project's name only before a separator ("Bento: thumbnails" → "Thumbnails"); "Hub mobile: topic header" and "Hub + Bebop: notes" stay whole.
-- **Wide windows** (900 px and up) keep the sidebar and the project's column, and have one header row: the topic sits in the top bar's left side, search, sessions and peers on the right.
-  - Inside a topic: its project's icon (the agent's mark for a topic with none), the whole title on up to two lines, "Project · next step" on one (the title and the whole next step in the tooltip), the session button, the tools and Archive / Unarchive (only the icon when the conversation is narrower than 620 px), then a thin line before the app's buttons. First comes ‹, back to All as on the phone (the same as the agent's row in the sidebar: it also closes a project's column or a session that's open); it stays put while another topic's row slides in. While a column is open (a project's, Needs you or Sessions) the ‹ starts the column's header instead, before its icon and name, and the conversation's header has none; it comes back there when the column closes. No ⋯.
-  - A click on the topic shows its project's column beside the conversation and keeps the topic open (a project picked in the sidebar opens its own last or first topic instead); a second click hides the column. A topic with no project isn't a button. The session button: one session opens its terminal in the conversation's place; several open the project's column, which lists them.
-  - In All, the top bar names the topic of the message at the top of the list, found as on the phone and waiting for the list to settle as there, with a › and the session button; a click opens that topic. Over a message with no topic it shows the agent: its mark, its name and "All messages".
-  - Over a session's terminal or a blank view the left side is empty.
-  - In a project's column a topic's next step is cut to two lines, as in the phone's sheets; the whole of it is in the tooltip.
-- **Motion.** When the row changes to another topic, the old row slides out by one edge while the new one slides in by the other, together (one push, 280 ms, clipped by the bar), and fades. In All it follows the list: scrolled down, the new topic comes up from the bottom edge; scrolled up, down from the top. Opening another topic on a wide window: from the bottom. The same topic repainted (its session or next step changed, or the pinned topic opened) doesn't move. The phone's floating row moves the same way, but appears without motion after messages with no topic; the phone's topic bar doesn't move (a topic opens from a sheet there). With reduced motion: a 120 ms fade, no movement.
-
-## Project links
-
-- `POST /agent/projects/:name/link {url, label?}` sets a project's "Open app" link; `url` null or "" removes it. Only https, or http on localhost/127.0.0.1/[::1], no user info, ≤500 chars; `label` ≤24 (default "Open app"). Kept in `project_links(key, url, label, updated)`, key = the name in lowercase (its own table: noteProjects rewrites `projects` rows). `GET /api/threads` adds `project_links: {key: {url, label}}`; a change re-sends `threads`.
-- `POST /api/projects/:key/link` (needs `X-Hub-Action: 1`): the same, from the app.
-- PWA: a project's header (sidebar page, phone project screen) shows a `<label> ↗` pill when the project has a link; it opens in the browser (`target=_blank`, `noopener noreferrer`), never inside the app. Right-click (mouse) or long-press (touch, 500 ms) on the header opens "App link for <name>": a URL field with Save, Cancel and, when set, Remove (an empty field removes too); a refused URL says so in place.
-
-## Claude usage
-
-- `GET /api/usage` → `{windows: {five_hour?, seven_day?}}`, each `{used (0–100), resets_at, updated}` (epoch seconds). Read from `usageDir` (`HUB_USAGE_DIR`; default `<claudeDir>/rate-limits`; `off`: always empty): `*.json` files of `{at, rate_limits: {five_hour?, seven_day?: {used_percentage, resets_at}}}`, one per session, written by the optional status line step (README, "Claude usage"). Skipped: files over 64 KB, not changed for 8 days, past the newest 500, or not readable as that shape. Read again at most every 15 s; never written to or deleted, and nothing else is called.
-- Per window: only reports whose reset is still ahead, and of those the latest reset (resets within 10 minutes of it are the same window). An idle session keeps an older, lower number (and a session can write one a few points below another's), so `used` is the highest among them, taken in the order written (`at`), and `updated` the newest `at` among the files with that number (when it was last written, not when Claude measured it). A report more than 20 points below the highest written before it means usage was reset inside the window (its end unchanged, as seen on 2026-12-02: 90, then 1–2 from 23:02): the count starts again from it. No folder or no current window: `{windows: {}}`.
-- PWA: one meter per window, the 5-hour one first: "Claude this week" or "Claude, 5-hour window" with the percent, a thin bar with a mark for how much of the window has gone (a bar that ends left of it is under pace), "Resets Sun 1:00 PM" ("Resets in 5 h" in the last day) and, when the report is older than 15 minutes, "as of 3 h ago". 75% and up amber, 90% red. The tooltip says where the number comes from. Wide windows: the foot of the sidebar, above Settings. Phone: the top of Sessions (a flat strip lined up with the rows, the reset on the label's line) and the foot of the Topics sheet (it stays under the list). Fetched at start, every minute while the app is in view, and on coming back after 30 s. Nothing shows without a current window.
-
-## v0.11: tools (bebop-tool v1)
-
-Replaces v0.10's boards: Board becomes the first tool.
-
-- **Manifest.** `bebop-tool.json` at the tool's root, checked by `ToolManifest` (zod) in `hub/tools.ts`: `bebop: 1`; `id` `^[a-z][a-z0-9]{1,15}$`, not one of chat, message, user, kind, thread, image, file, voice, raw, dictated, answer, reply, tool (the id prefixes the channel's meta keys); `name` ≤40; `version`, `description`, `icon` (.svg/.png/.webp inside the tool); `scope` (`topic`, the default, or `project`, see Project tools); `frame {url, link?, allow?}` (paths on the tool's origin, `url` with `{instance}`, both may use `{page}`); `instance.pattern` (a regex that must accept the hub's ids, default `^[A-Za-z0-9_-]{6,64}$`); `ref` (≤6 keys `[a-z]{1,16}`, not `id`: the only keys a post may carry; a project tool also gets `page`); `install` and `serve.command` as argv lists, never a shell string; `serve {port, health}`; `secrets` (env names the tool may take from the hub's environment, never `HUB_*`); `requires {claudeLogin?}`; `agent {cli?, instructions?}`.
-- **Listing.** `data/tools.json` or `HUB_TOOLS_FILE`: an array (or `{tools: [...]}`) of `{source, origin, port?, run?, env?, allow?}`. `source` = `git+<url>#<ref>` (ref: tag, branch or commit; none = the remote's HEAD) or a local folder (relative to the file), used in place. `origin` = where the app reaches the tool: https, or http on localhost; only an origin; never the hub's own (`HUB_PUBLIC_ORIGIN`, `http://127.0.0.1:<port>`, `localhost`; the app also refuses its page's origin). `allow` grants frame permissions beyond `clipboard-write` and `fullscreen`. Loaded once at start; a bad entry is logged and skipped; the first tool with an id wins.
-- **Git sources.** Only `scripts/tools.ts` fetches code. `add` makes a shallow clone at the ref (`git init`, `fetch --depth 1 <url> <ref>`, `checkout --detach FETCH_HEAD`, hooks off) in a temp folder beside `tools/`, validates the manifest, prints it with every install/serve argv and the origin, permissions and env, asks y/N on a TTY (`--yes` otherwise; refuses off a TTY without it), then moves it to `tools/<id>/` beside the tools file and writes `tools.lock.json`: `{<id>: {id, source, url, ref, commit, installed, added, updated?}}`. `installed` = the commit the install steps last succeeded for (set at once when there are none). `install <id>` runs `install` argv lists in the tool's folder (spawn, no shell; environment without `HUB_*`). `update <id> [--ref r]` fetches into a temp folder, shows old → new commit and whether install/serve/frame changed, asks, moves the old checkout to the Trash and resets `installed`. `remove <id>` drops the entry and lock and moves a clone to `~/.Trash` (folders are left). The hub loads a git entry only if the lock pins its source, `tools/<id>/.git/HEAD` is that commit, the manifest's id is the lock's id and, when the manifest has install steps, `installed` is that commit; otherwise it logs why and skips it. Nothing is auto-updated.
-- **run: true.** `hub/tools.ts` `superviseTools`, started once the hub listens: spawns `serve.command` (argv) in the tool's folder, detached into its own process group, stdout and stderr appended to `data/logs/tools/<id>.log` (moved to `.log.1` when over 10 MB at a start; the hub writes `[hub <time>] …` lines there too). Environment: from the hub's, only `PATH HOME USER LOGNAME SHELL TMPDIR LANG TERM TZ`, `LC_*` and `MISE_*`, the manifest's `secrets` and, with `requires.claudeLogin`, `CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY CLAUDE_CONFIG_DIR` (never `HUB_*`; `toolBaseEnv`), then `BEBOP_HUB_ORIGIN` (space-separated: `HUB_PUBLIC_ORIGIN`, `http://127.0.0.1:<hub port>`, `http://localhost:<hub port>`), then the entry's `env`, then `PORT` (entry `port`, else `serve.port`) and `BEBOP_TOOL_ID`. Not started while something already accepts connections on 127.0.0.1:`PORT` (retried with the backoff). Health: `GET http://127.0.0.1:<PORT><serve.health or />`, 2 s timeout, status < 400 = up; every 1 s until the first success, then every 5 s; `up` in `/api/config`. Exit → all of its group still alive gets SIGTERM, restart after the backoff: 1 s, doubling to 60 s, back to 1 s after 60 s healthy. A pid file (`data/logs/tools/<id>.pid`) lets the next hub SIGTERM a server a crashed hub left (only if that pid's command still contains the serve command's program). `hub.stop()` → SIGTERM to each group, SIGKILL after 5 s if any process of it is left; it returns a promise that resolves when they're gone (`hub/main.ts` waits; a second signal exits at once). Without `serve.command` or a port, `run` is logged and ignored.
-- **Compat.** `HUB_BOARD_ORIGIN` → a built-in `board` tool: frame `/b/{instance}?host=1`, ref `thread`, `number`, Board's agent paragraph; logged as deprecated; a `board` in tools.json wins. `/api/config` keeps `board: origin | null` and `POST /api/threads/:id/board` answers `{board, …}`, both for the app from before tools, for one release.
-- **Instances.** `tool_instances(tool, scope, scope_key, instance, created, PK(tool, scope, scope_key), UNIQUE(tool, instance))`: scope `topic` (scope_key = the thread id) or `project` (scope_key = the project key). A table from before scopes (`tool, thread, …`) is rebuilt at start with its rows as `topic`. On every start `INSERT OR IGNORE … SELECT 'board', 'topic', thread, board, created FROM boards` (the boards table stays). `POST /api/threads/:id/tools/:tool` (needs `X-Hub-Action: 1`) → `{tool, instance, origin, frame, link, scope, page}`, made on first use: the thread id (project tools: the project key) with runs of other characters as `-`, trimmed, `-<tool id>` added under 6 chars, cut to 64; a taken id gets `-2`, `-3`…; 404 for an unknown tool. A topic tool's `page` is the thread id.
-- **Project tools** (`scope: "project"`). Project key = `thread_meta.project` in lowercase (the app's `projectKey`), else a project conversation's id (`project-<key>~…`), else the project whose overview topic it is; none → `desk`. From a topic: that key's instance (a topic whose project the agent stopped listing keeps the key it was opened under), at page = the topic's page name: the thread id with runs outside `[A-Za-z0-9_-]` as `-`, cut to 64, `-2`… if taken on that instance or `overview`; kept in `tool_pages(tool, scope_key, page, thread, title, created, PK(tool, scope_key, page))`. The overview's own topic opens at `overview`. `POST /api/projects/:key/tools/:tool` (`X-Hub-Action: 1`, optional body `{name}`: the project's name as the app shows it) → the same plus `project`, at page `overview`; 400 for a topic tool. `{page}` is filled URL-encoded. Migration: the first time a project's instance is asked for and there is none, a `topic` row of that tool whose thread is in that project (the asking topic's first, else the oldest) becomes the project's, and its thread the overview's topic (`tool_pages` page `overview`); logged.
-- **Project tool posts.** `tool.instance` must be a `project` instance of that tool, and `ref.page` (else the thread the post was sent in) a page of it: one in `tool_pages` for that instance, or a topic id whose project key is the instance's; else 400. The message goes into that page's topic (`thread` in the request is ignored). `overview` → the topic in `tool_pages`, else one made now: id `<key>~<tool>` (`-2`… if taken), title `<name> · <Tool>` (name from the open request, else the project as the agent wrote it, kebab-case as words; `Desk` for desk), `thread_meta.project` = the key (none for desk); `/api/threads` keeps its title and project even after the agent's thread lists drop them. `ref.page` is kept as sent, so the agent gets `<id>_page`.
-- **Config.** `GET /api/config` adds `tools: [{id, name, version, icon, origin, scope, frame, link, allow, up}]` (frame/link are templates; `icon` = `api/tools/<id>/icon`, served sandboxed; `up`: true/false for a `run: true` tool, null otherwise) and `agent_id` (`HUB_AGENT_ID`, default the agent name in lowercase).
-- **CSP.** index.html: `frame-src 'self' <tool origins>; frame-ancestors 'none'`.
-- **Messages.** `POST /api/messages` (text) accepts `tool: {id, instance, ref, link?}`. Kept only if the tool is loaded, the instance matches its pattern and is this thread's instance of it (a tool posts only into its own topic); `ref` keeps only the manifest's keys with string (≤200) or number values; `link` only on the tool's origin. Anything else is dropped and the message still goes. A legacy `board: {id, thread, number, link}` is read as `tool: {id: "board", …}`. The channel adds meta `tool=<id>`, `<id>_id=<instance>`, `<id>_<key>` per ref key (Board: `board_id`, `board_thread`, `board_number`); a message stored with `board` still gets `board_id` / `board_thread`.
-- **Agent.** `GET /agent/tools` → `[{id, name, origin, scope, ref, cli, instructions}]`, `{cli}` filled in with the absolute path, instructions capped at 800 characters. The channel fetches it at start (1.5 s timeout, skipped if the hub is down) and appends "Tools installed by the operator, with their instructions" after a generic paragraph about `tool=` messages.
-- **PWA.** One context-bar button per tool (its icon, Board's built-in one, or a generic one). One panel at a time: wide, a fixed column on the right (`--tool-col`, resizable, kept per browser as `tool-width`, read from `board-width` once), `#app.tool-on` makes room; phone, a full-screen sheet with ✕ (Esc too), the app behind inert. The panel follows the topic with the same tool (a project tool at that topic's page); All, a session or a blank view closes it. A project tool also has a button in the project's header (sidebar page, phone project screen) that opens its overview (on the phone over the Topics sheet); the overview stays open until another topic is picked. Panel title: `<Tool> · <topic>`, or `<Tool> · <Project>` on an overview. The iframe: `sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads"` (no top navigation; same-origin is safe only because the origin differs from the app's), `allow` = the tool's granted permissions, `referrerpolicy="origin"`. No answer in 12 s → "<Tool> isn't answering".
-
-### bebop-tool v1 (postMessage)
-
-Every message is an object with `protocol: "bebop-tool"`, `v: 1`, `type`. The app accepts only `event.origin === tool origin && event.source === the iframe's window` and answers only to the tool's origin, never `*`. The tool should talk only to `window.parent`, and after `init` only to the origin that sent it (and send CSP `frame-ancestors` with the hub's origin).
-
-| Tool → app | fields | |
-|---|---|---|
-| `hello` | `versions: [1]` | until `init` arrives |
-| `ready` | `link?` | the instance's own link (kept if on the tool's origin) for "Open on its own" |
-| `status` | `text` (≤80 shown), `busy` | a line under the panel's title |
-| `post` | `id`, `text`, `link?`, `files: [{name, mime, data}]`, `ref: {key: string \| number}`, `key` | goes into the topic as the user |
-
-| App → tool | fields | |
-|---|---|---|
-| `init` | `instance`, `agent: {id, name}`, `user: {name}`; a project tool also `page: {id, title}` and `title` (= page.title: the topic's title, `Overview` for the overview) | answer to `hello` |
-| `post-ack` | `id`, `ok`, `error?` | when the post is in the topic or refused: within 10 s, or up to ~20 s if it was queued |
-
-A post: ≤4 files, 10 MB in all, mime png/jpeg/webp/json/text/plain; `data` is a data URL, or for JSON an object or string, or for text a string. Files are uploaded, then the message `📌 <Tool>: <text>` (`📌 Board #2: …` when the text starts with `#n`) plus the link, with `tool: {id, instance, ref, link}` and `client_id` = `tool:<id>:` + a hash of instance and `key` (a resent post is a no-op). Per tool, at most one post every 2 s: a post that comes sooner waits in a queue of at most 5 and goes out 2 s after the one before (`web/limits.js`); its `post-ack` comes when it has been sent (the 9 s timeout runs from leaving the queue), so a tool should wait about 30 s for an ack. Refused at once with `ok: false`: a full queue ("too many posts; wait a moment"), or 20 posts in the last minute counting the queued ones ("…wait a minute"). A resent post with the same `key` is a no-op, so a tool may retry after a timeout.
-
-Board's own `board-host` v1 (docs/host-bridge.md in Board) is still accepted from the `board` tool until Board speaks bebop-tool: `hello` → `init {deliver: [agent_id], defaultAnswerer: agent_id, user}`; `status {drawing, openThreads}` → "Drawing… · n open threads"; `comment {id, context}` → a post (`#<n>: <text>`, `board-snapshot.png` from the snapshot, `board-context.json` = context minus snapshot, ref `{thread, number}`, key = commentId) → `comment-ack`.
-
-Planned (not built): a channel MCP call `tool {id, args}` in place of each tool's own CLI; publishing to Bebop.
-
+- `bun test` stays green, and each change brings its test. Browser tests are in `test/browser` (`README.md`, Tests).
+- Every change to the app bumps the shell version (`web/sw.js`) and `APP_VERSION` together, and a new route goes in the table above. Tests check both.
+- Prefer the platform (`Bun.serve`, `bun:sqlite`, SSE) to a dependency.
+- Nothing personal in the repo: no names, hosts, tokens or home paths.

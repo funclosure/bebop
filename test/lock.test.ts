@@ -163,3 +163,93 @@ test('passkeys: the user handle is this hub\'s own random id (never the login), 
     expect(o3.user.id).not.toBe(o.user.id)
   } finally { other.hub.stop() }
 })
+
+const TOKEN2 = 'other-session-token-0123456789abcdef'
+const cookie2 = { cookie: `hub_session=${TOKEN2}` }
+const session = (token: string, passkey: string | null, created = Date.now()) =>
+  ctx.hub.db.query('INSERT INTO auth_sessions (hash, login, created, seen, stepup, passkey) VALUES (?, ?, ?, ?, ?, ?)').run(hash(token), 'local', created, Date.now(), Date.now(), passkey)
+const say = (text: string) => ctx.agent('/agent/send', { method: 'POST', body: JSON.stringify({ kind: 'text', text }) })
+/** The messages a stream gets, and whether the hub closed it. */
+async function stream(headers: Record<string, string>) {
+  const res = await ctx.user('/api/events', { headers })
+  expect(res.status).toBe(200)
+  const got = { text: '', closed: false }
+  const reader = res.body!.getReader(), dec = new TextDecoder()
+  void (async () => { for (;;) { const r = await reader.read(); if (r.done) { got.closed = true; return } got.text += dec.decode(r.value) } })().catch(() => { got.closed = true })
+  return Object.assign(got, { stop: () => reader.cancel().catch(() => {}) })
+}
+const until = async (f: () => boolean) => { for (let i = 0; i < 100 && !f(); i++) await Bun.sleep(10) }
+
+test('Lock now cuts every stream of that session, and no other', async () => {
+  ctx = startHub()
+  addPasskey()
+  session(TOKEN, 'cred-1'); session(TOKEN2, 'cred-1')
+  const a = await stream(cookie), b = await stream(cookie), other = await stream(cookie2) // two tabs, another device
+  await ctx.user('/api/auth/lock', { method: 'POST', headers: cookie })
+  await say('after-lock')
+  await until(() => a.closed && b.closed && other.text.includes('after-lock'))
+  expect([a.closed, b.closed, other.closed]).toEqual([true, true, false])
+  expect(a.text + b.text).not.toContain('after-lock')
+  expect(other.text).toContain('after-lock')
+  await other.stop()
+})
+
+test('Lock all ends every device’s session, and only an unlocked one may ask', async () => {
+  ctx = startHub()
+  addPasskey(); session(TOKEN); session(TOKEN2)
+  const other = await stream(cookie2), lockAll = (c: Record<string, string>) => ctx.user('/api/auth/lock', { method: 'POST', body: '{"all":true}', headers: c })
+  expect((await lockAll({})).status).toBe(401)
+  expect((await ctx.user('/api/messages', { headers: cookie2 })).status).toBe(200)
+  expect((await lockAll(cookie)).status).toBe(200)
+  await until(() => other.closed); expect(other.closed).toBe(true)
+  for (const c of [cookie, cookie2]) expect((await ctx.user('/api/messages', { headers: c })).status).toBe(401)
+})
+
+test('removing a passkey ends the sessions it opened, with their streams', async () => {
+  ctx = startHub()
+  addPasskey()
+  const add = (id: string) => ctx.hub.db.query('INSERT INTO passkeys (id, login, public_key, counter, created) VALUES (?, ?, ?, 0, ?)').run(id, 'local', new Uint8Array([4]), Date.now())
+  const remove = async (id: string) => (await ctx.user('/api/auth/passkeys/remove', { method: 'POST', body: JSON.stringify({ id }), headers: { ...cookie, 'x-hub-action': '1' } })).json()
+  const status = async (c: Record<string, string>) => (await ctx.user('/api/messages', { headers: c })).status
+  add('cred-2')
+  session(TOKEN, 'cred-1'); session(TOKEN2, 'cred-2')
+  // Each device asked for notifications; the removed one's end with its passkey.
+  for (const [c, n] of [[cookie, 'mine'], [cookie2, 'lost']] as const) expect((await ctx.user('/api/push/subscribe', { method: 'POST', headers: c, body: JSON.stringify({ endpoint: `https://push.example/${n}`, keys: { p256dh: 'x', auth: 'y' } }) })).status).toBe(201)
+  const devices = () => (ctx.hub.db.query('SELECT endpoint FROM push_subs').all() as { endpoint: string }[]).map(x => x.endpoint.split('/').at(-1))
+  const lost = await stream(cookie2), mine = await stream(cookie)
+  expect(devices().sort()).toEqual(['lost', 'mine'])
+  expect(await remove('cred-2')).toEqual({ ok: true })
+  expect(devices()).toEqual(['mine'])
+  await say('after-removal')
+  await until(() => lost.closed && mine.text.includes('after-removal'))
+  expect(lost.closed).toBe(true)
+  expect(lost.text).not.toContain('after-removal')
+  expect([await status(cookie2), await status(cookie)]).toEqual([401, 200])
+  expect(mine.closed).toBe(false)
+
+  // A session from before the hub kept its passkey could be the lost device's: it ends too.
+  add('cred-3'); session(TOKEN2, null)
+  expect(await remove('cred-3')).toEqual({ ok: true })
+  expect([await status(cookie2), await status(cookie)]).toEqual([401, 200])
+
+  // The passkey this app was unlocked with: it locks as well, and is told so.
+  add('cred-4')
+  expect(await remove('cred-1')).toEqual({ ok: true, locked: true })
+  expect(await status(cookie)).toBe(401)
+  await until(() => mine.closed)
+  expect(mine.closed).toBe(true)
+})
+
+test('a stream ends with its session after 30 days, and one from before the lock was on ends too', async () => {
+  ctx = startHub({ lock: { sweepMs: 20 } })
+  const before = await stream({})
+  await Bun.sleep(60)
+  expect(before.closed).toBe(false) // no lock yet
+  addPasskey()
+  session(TOKEN, 'cred-1'); session(TOKEN2, 'cred-1')
+  const a = await stream(cookie), b = await stream(cookie2)
+  ctx.hub.db.query('UPDATE auth_sessions SET created = ? WHERE hash = ?').run(Date.now() - 31 * 24 * 3600_000, hash(TOKEN2))
+  await until(() => before.closed && b.closed)
+  expect([before.closed, a.closed, b.closed]).toEqual([true, false, true])
+  await a.stop()
+})

@@ -268,7 +268,7 @@ function isTabRow(l) {
 function parseTabs(l) {
   return l.replace(/[←→]/gu, ' ').split(/\s{2,}|(?=[☐☒☑✔✓]\s)/u).map(s => s.trim()).filter(Boolean).map(s => {
     const m = s.match(/^([☐☒☑✔✓])\s*(.*)$/u)
-    return m ? { label: m[2], done: m[1] !== '☐' } : { label: s, done: false }
+    return m ? { label: m[2], done: m[1] !== '☐' && m[2] !== 'Submit' } : { label: s, done: false }
   }).filter(t => t.label)
 }
 
@@ -289,3 +289,12 @@ export function keysFor(dialog, option) {
 
 /** Whether the app can show `dialog` as a card. */
 export const cardable = dialog => !!dialog && dialog.options.length >= 2
+
+/** What makes this the same question: what it asks, about what, and its choices. Not which option has
+ * the focus or which boxes are ticked: those move while it's the same question. The app sends it with
+ * an answer, and the hub refuses the keys when the screen by then shows another one. */
+export const questionKey = d => !d ? '' : JSON.stringify([d.kind, d.title, d.context, d.header, d.prompt, (d.tabs ?? []).map(t => t.label), d.options.filter(o => !o.input).map(o => [o.n, words(o)])])
+// An option's words in one line: where its label ends and its description starts is a guess from the
+// widest line on the screen, which can differ between two reads. The free-text row is left out: it
+// changes when it's focused or typed in.
+function words(o) { return `${o.label} ${o.description ?? ''}`.replace(/\((?:Recommended|recommended)\)/g, '').replace(/\s+/g, ' ').trim() }

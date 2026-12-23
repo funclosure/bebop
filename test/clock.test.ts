@@ -1,5 +1,6 @@
 // The clock: timers in SQLite that put a kind "timer" note in the agent's inbox when due.
 import { test, expect, afterAll } from 'bun:test'
+import { Database } from 'bun:sqlite'
 import { startHub, readSSE } from './helpers'
 import { openDb } from '../hub/db'
 import { join } from 'path'
@@ -219,4 +220,51 @@ test('the app: a fired timer is a message from the clock: a sender line, the tex
   for (const gone of ['.note-line', '.note-meta', '.timer-card', '.ev-head']) expect(css).not.toContain(gone)
   const { S: words } = await import('../web/strings.js')
   expect(words.timerFor('Faye')).toBe('Timer for Faye')
+})
+
+test('a database held by another process: a short hold is waited out, and a timer due meanwhile fires once it is free', async () => {
+  const logs: string[] = []
+  const { hub, dataDir, agent, user } = startHub({ timerRetryMs: 100, log: m => logs.push(m) })
+  expect(hub.db.query('PRAGMA busy_timeout').get()).toEqual({ timeout: 1000 })
+
+  // Another process holds it for 300 ms: a message waits and is kept.
+  const holder = Bun.spawn([process.execPath, '-e', `
+    const { Database } = require('bun:sqlite')
+    const db = new Database(${JSON.stringify(join(dataDir, 'hub.sqlite'))})
+    db.exec('BEGIN IMMEDIATE'); console.log('held')
+    setTimeout(() => { db.exec('COMMIT'); process.exit(0) }, 300)`], { stdout: 'pipe' })
+  await holder.stdout.getReader().read()
+  expect((await user('/api/messages', { method: 'POST', body: JSON.stringify({ kind: 'text', text: 'hello' }) })).status).toBe(201)
+  await holder.exited
+
+  // Held longer than the hub waits, over two timers' time: the hub stays up.
+  hub.db.exec('PRAGMA busy_timeout = 20')
+  await agent('/agent/timers', { method: 'POST', body: JSON.stringify({ text: 'check the kite', at: Date.now() + 150 }) })
+  await agent('/agent/timers', { method: 'POST', body: JSON.stringify({ text: 'check the harbor', at: Date.now() + 160 }) })
+  const other = new Database(join(dataDir, 'hub.sqlite'))
+  other.exec('BEGIN IMMEDIATE')
+  await Bun.sleep(500)
+  expect(logs.filter(l => l.includes('could not fire')).length).toBeGreaterThan(1) // tried again, not in a tight loop
+  expect(logs.filter(l => l.includes('could not fire')).length).toBeLessThan(6)
+  expect((await (await user('/api/timers')).json()).timers.length).toBe(2)
+  other.exec('COMMIT')
+  await Bun.sleep(300)
+  const texts = (await (await user('/api/messages')).json()).filter((m: any) => m.kind === 'timer').map((m: any) => m.body.text)
+  expect(texts.sort()).toEqual(['check the harbor', 'check the kite'])
+  expect((await (await user('/api/timers')).json()).timers).toEqual([])
+  other.close()
+  await hub.stop()
+})
+
+test('the user skips a repeating timer once: it goes on at the next time, and the agent hears which one was skipped', async () => {
+  const due = Date.now() + 3_600_000
+  const t = await json(await post(h.agent, '/agent/timers', { text: 'Water the plants', at: due, repeat: 'daily' }))
+  const once = await json(await post(h.agent, '/agent/timers', { text: 'Call the shop', at: due }))
+  const go = { 'x-hub-action': '1' }
+  expect((await post(h.user, `/api/timers/${once.id}/skip`, {}, go)).status).toBe(400)
+  const r = await json(await post(h.user, `/api/timers/${t.id}/skip`, {}, go))
+  expect(r.due).toBe(nextDue(due, 'daily', due))
+  const note = (await json(await h.agent('/agent/history'))).at(-1)
+  expect(note.body).toMatchObject({ change: 'moved', skipped: true, was: due, due: r.due })
+  expect(renderContent(note)).toStartWith(`The user skipped timer ${t.id} ("Water the plants") once`)
 })

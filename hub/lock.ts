@@ -2,7 +2,8 @@
 // Off until the first passkey is registered. From then on /api/* (except /api/auth/*)
 // and /files/* need an unlocked session: a cookie set after a passkey assertion with
 // user verification (Face ID / Touch ID), which locks again after `idleMs` without
-// requests or an open event stream. Answers to approval cards also need a fresh
+// requests or an open event stream. A session that ends (Lock now, its passkey removed, 30 days)
+// takes its open event streams with it. Answers to approval cards also need a fresh
 // assertion (step-up), even while unlocked.
 import type { Database } from 'bun:sqlite'
 import { createHash, randomBytes } from 'crypto'
@@ -13,13 +14,14 @@ import {
 } from '@simplewebauthn/server'
 
 const COOKIE = 'hub_session'
+const NO_COOKIE = `${COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`
 const SESSION_MAX_MS = 30 * 24 * 3600_000
 const CHALLENGE_MS = 5 * 60_000
 
 type PasskeyRow = { id: string; login: string; public_key: Uint8Array; counter: number; transports: string | null; name: string | null; created: number; last_used: number | null }
-type SessionRow = { hash: string; login: string; created: number; seen: number; stepup: number }
+type SessionRow = { hash: string; login: string; created: number; seen: number; stepup: number; passkey: string | null }
 
-export type LockOptions = { idleMs?: number; stepupMs?: number; rpName?: string; rpId?: string }
+export type LockOptions = { idleMs?: number; stepupMs?: number; sweepMs?: number; rpName?: string; rpId?: string }
 
 const hashToken = (t: string) => createHash('sha256').update(t).digest('hex')
 
@@ -35,6 +37,9 @@ export function createLock(db: Database, opts: LockOptions = {}) {
       hash TEXT PRIMARY KEY, login TEXT NOT NULL, created INTEGER NOT NULL, seen INTEGER NOT NULL, stepup INTEGER NOT NULL
     );
   `)
+  // The passkey that opened the session (or unlocked it last): removing it ends the session.
+  // Null: a session from before this was kept.
+  if (!(db.query('PRAGMA table_info(auth_sessions)').all() as { name: string }[]).some(c => c.name === 'passkey')) db.exec('ALTER TABLE auth_sessions ADD COLUMN passkey TEXT')
   const q = {
     count: db.query('SELECT COUNT(*) AS n FROM passkeys'),
     all: db.query('SELECT * FROM passkeys ORDER BY created'),
@@ -42,10 +47,12 @@ export function createLock(db: Database, opts: LockOptions = {}) {
     insert: db.query('INSERT INTO passkeys (id, login, public_key, counter, transports, name, created) VALUES (?, ?, ?, ?, ?, ?, ?)'),
     used: db.query('UPDATE passkeys SET counter = ?, last_used = ? WHERE id = ?'),
     session: db.query('SELECT * FROM auth_sessions WHERE hash = ?'),
-    putSession: db.query('INSERT INTO auth_sessions (hash, login, created, seen, stepup) VALUES (?, ?, ?, ?, ?)'),
+    putSession: db.query('INSERT INTO auth_sessions (hash, login, created, seen, stepup, passkey) VALUES (?, ?, ?, ?, ?, ?)'),
     touch: db.query('UPDATE auth_sessions SET seen = ? WHERE hash = ?'),
-    stepup: db.query('UPDATE auth_sessions SET seen = ?, stepup = ? WHERE hash = ?'),
+    stepup: db.query('UPDATE auth_sessions SET seen = ?, stepup = ?, passkey = ? WHERE hash = ?'),
     drop: db.query('DELETE FROM auth_sessions WHERE hash = ?'),
+    // A session that doesn't say which passkey opened it may be the removed one's: it ends too, except the one asking.
+    ofPasskey: db.query('SELECT hash FROM auth_sessions WHERE passkey = ?1 OR (passkey IS NULL AND hash != ?2)'),
     rename: db.query('UPDATE passkeys SET name = ? WHERE id = ?'),
     remove: db.query('DELETE FROM passkeys WHERE id = ?'),
     prune: db.query('DELETE FROM auth_sessions WHERE created < ? OR seen < ?'), // seen: a day, so a long-open stream isn't cut
@@ -53,10 +60,19 @@ export function createLock(db: Database, opts: LockOptions = {}) {
   // Outstanding challenges, in memory (a restart just means asking again). Several at once,
   // so the phone and the Mac don't cancel each other's; each one works once.
   const challenges = new Map<string, { purpose: 'reg' | 'auth'; at: number }>()
-  // Sessions with an open event stream count as active: the app is on screen.
-  const streams = new Map<string, number>()
+  // Sessions with an open event stream count as active: the app is on screen. Kept by session
+  // ('' = opened without one, while the lock was off), each with what closes it.
+  const streams = new Map<string, Set<() => void>>()
 
   const enabled = () => (q.count.get() as { n: number }).n > 0
+
+  function closeStreams(hash: string) {
+    const open = streams.get(hash)
+    streams.delete(hash)
+    for (const close of open ?? []) close()
+  }
+  /** Ends a session, and the event streams opened with it. */
+  function end(hash: string) { q.drop.run(hash); closeStreams(hash) }
 
   // 16 random bytes made once per hub (kept with the passkeys), so its passkeys never share a
   // user handle with another hub's.
@@ -81,16 +97,16 @@ export function createLock(db: Database, opts: LockOptions = {}) {
     if (!s) return null
     const now = Date.now()
     const live = streams.has(s.hash)
-    if (now - s.created > SESSION_MAX_MS || (!live && now - s.seen > idleMs)) { q.drop.run(s.hash); return null }
+    if (now - s.created > SESSION_MAX_MS || (!live && now - s.seen > idleMs)) { end(s.hash); return null }
     if (now - s.seen > 15_000) { q.touch.run(now, s.hash); s.seen = now }
     return s
   }
 
-  function newSession(login: string): string {
+  function newSession(login: string, passkey: string): string {
     const t = randomBytes(32).toString('base64url')
     const now = Date.now()
     q.prune.run(now - SESSION_MAX_MS, now - 24 * 3600_000)
-    q.putSession.run(hashToken(t), login, now, now, now)
+    q.putSession.run(hashToken(t), login, now, now, now, passkey)
     return `${COOKIE}=${t}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_MAX_MS / 1000}`
   }
 
@@ -141,8 +157,12 @@ export function createLock(db: Database, opts: LockOptions = {}) {
 
     if (path === '/api/auth/lock') {
       const t = cookieToken(req)
-      if (t) q.drop.run(hashToken(t))
-      return json({ ok: true }, 200, { 'set-cookie': `${COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0` })
+      // Every device at once (a phone left somewhere): asked from one that's unlocked.
+      if ((await req.json().catch(() => null) as { all?: unknown } | null)?.all === true) {
+        if (!session(req)) return fail(401, 'locked')
+        for (const { hash } of db.query('SELECT hash FROM auth_sessions').all() as { hash: string }[]) end(hash)
+      } else if (t) end(hashToken(t))
+      return json({ ok: true }, 200, { 'set-cookie': NO_COOKIE })
     }
 
     if (path === '/api/auth/register/options') {
@@ -187,7 +207,7 @@ export function createLock(db: Database, opts: LockOptions = {}) {
       const c = v.registrationInfo.credential
       const name = typeof b.name === 'string' && b.name.trim() ? b.name.trim().slice(0, 60) : null
       q.insert.run(c.id, login, c.publicKey, c.counter, c.transports ? JSON.stringify(c.transports) : null, name, Date.now())
-      return json({ ok: true, id: c.id }, 201, { 'set-cookie': newSession(login) })
+      return json({ ok: true, id: c.id }, 201, { 'set-cookie': newSession(login, c.id) })
     }
 
     if (path === '/api/auth/login/options') {
@@ -222,8 +242,8 @@ export function createLock(db: Database, opts: LockOptions = {}) {
       // An unlocked session is refreshed in place; otherwise a new one starts.
       const s = session(req)
       // `id`: the passkey that unlocked, so the app can mark it "This device".
-      if (s) { q.stepup.run(now, now, s.hash); return json({ ok: true, id: key.id }) }
-      return json({ ok: true, id: key.id }, 200, { 'set-cookie': newSession(login) })
+      if (s) { q.stepup.run(now, now, key.id, s.hash); return json({ ok: true, id: key.id }) }
+      return json({ ok: true, id: key.id }, 200, { 'set-cookie': newSession(login, key.id) })
     }
 
     // Managing passkeys: a fresh Face ID, like adding one. The last passkey can't be removed
@@ -242,8 +262,12 @@ export function createLock(db: Database, opts: LockOptions = {}) {
         return json({ ok: true, name })
       }
       if ((q.count.get() as { n: number }).n <= 1) return json({ error: 'the last passkey cannot be removed here', code: 'last_passkey' }, 409)
+      const ended = (q.ofPasskey.all(id, s.hash) as { hash: string }[]).map(x => x.hash)
       q.remove.run(id)
-      return json({ ok: true })
+      db.query('DELETE FROM push_subs WHERE passkey = ? OR passkey IS NULL').run(id) // a lost device stops getting messages in its notifications
+      for (const h of ended) end(h)
+      // `locked`: this app was unlocked with that passkey, so it locks too.
+      return ended.includes(s.hash) ? json({ ok: true, locked: true }, 200, { 'set-cookie': NO_COOKIE }) : json({ ok: true })
     }
 
     return fail(404, 'not found')
@@ -257,25 +281,36 @@ export function createLock(db: Database, opts: LockOptions = {}) {
       if (!enabled() || session(req)) return null
       return fail(401, 'locked')
     },
+    /** The passkey the request's session was unlocked with last. */
+    passkeyOf(req: Request): string | null { return session(req)?.passkey ?? null },
     /** For actions that need a fresh Face ID even while unlocked. */
     steppedUp(req: Request): boolean {
       if (!enabled()) return true
       const s = session(req)
       return !!s && Date.now() - s.stepup <= stepupMs
     },
-    streamOpened(req: Request) {
-      const t = cookieToken(req)
-      if (!t) return
-      const h = hashToken(t)
-      streams.set(h, (streams.get(h) ?? 0) + 1)
+    /** An event stream opened: `close` cuts it when its session ends. Gives what to call when it closed by itself. */
+    streamOpened(req: Request, close: () => void): () => void {
+      const t = cookieToken(req), h = t ? hashToken(t) : ''
+      if (!streams.has(h)) streams.set(h, new Set())
+      streams.get(h)!.add(close)
+      return () => {
+        const open = streams.get(h)
+        if (!open?.delete(close) || open.size) return
+        streams.delete(h)
+        if (h) try { q.touch.run(Date.now(), h) } catch {} // runs when a stream drops, with no one to catch
+      }
     },
-    streamClosed(req: Request) {
-      const t = cookieToken(req)
-      if (!t) return
-      const h = hashToken(t)
-      const n = (streams.get(h) ?? 1) - 1
-      if (n > 0) streams.set(h, n)
-      else { streams.delete(h); q.touch.run(Date.now(), h) }
+    /** Every minute: closes streams whose session is over (30 days, or removed by scripts/passkeys.ts)
+     *  or that were opened before the lock was on; a session with one open stays in use. */
+    sweep() {
+      if (!enabled()) return
+      const now = Date.now()
+      for (const h of [...streams.keys()]) {
+        const s = h ? q.session.get(h) as SessionRow | null : null
+        if (!s || now - s.created > SESSION_MAX_MS) end(h)
+        else q.touch.run(now, h)
+      }
     },
   }
 }

@@ -91,6 +91,7 @@ PWA (phone, browser) ──HTTPS via tailscale serve──▶ hub (Bun, SQLite) 
 - The hub listens on `127.0.0.1` only. `tailscale serve` is the one way in from outside, and it adds the caller's Tailscale login to each request. `HUB_ALLOWED_LOGINS` lists the logins that may use the app; set it before you expose the hub.
 - The agent side (`/agent/*`) needs the bearer token in `data/agent.token` and is refused for anything that came through `tailscale serve`, so only processes on the machine can act as the agent.
 - The Sessions view never runs a shell: it calls the herdr or Rex CLI with an argument list, accepts only a short list of keys, and logs every action. But it does type into your terminal sessions: **anyone who can open and unlock the app can send keys and prompts to them**, so the app is as powerful as your shell. Keep `HUB_ALLOWED_LOGINS` tight and turn on the passkey lock (below) if you use Sessions.
+- Your browser would send your login along with a request made by any page you have open. So the hub takes changes (messages, uploads, settings) only from the app's own page: another website, or a tool on another port of the same machine, gets a 403. If the app itself is ever refused, say because a proxy changes its address, the log names the address: put it in `HUB_PUBLIC_ORIGIN`.
 - Never expose the hub with `tailscale funnel`. Funnel traffic arrives from localhost without a login header, so in dev mode (no `HUB_ALLOWED_LOGINS`) it would be let in as you.
 - The login is a header that `tailscale serve` adds. A process on the machine itself could send the same header, so the hub trusts the machine it runs on.
 - A project's peer token (`data/peer-tokens/`) opens one route, `POST /peer/tell`: a note for the agent. It can't read anything or reach you directly. All sessions run as your user, so the token says which project sent a note; it isn't a wall between sessions.
@@ -123,6 +124,26 @@ launchctl kickstart -k gui/$(id -u)/dev.bebop.<name>                            
 ```
 
 On Linux, a systemd user unit (`~/.config/systemd/user/bebop.service`, `Restart=always`) and `systemctl --user enable --now bebop`.
+
+## Backups
+
+A minute after every start, and then once a day, the hub copies its database and the files people sent into `data/backups`. It keeps 7 daily copies and 4 weekly ones. Every file is copied once; on the same Mac disk that takes no extra room.
+
+A copy on the same disk doesn't survive a broken disk. To use another drive, make a folder on it and name it: `HUB_BACKUP_DIR=/Volumes/<drive>/bebop`. The hub never makes that folder. When the drive isn't connected it writes a line in the log and tries again every hour. Use one folder per hub. The first time, macOS may ask to let the hub use the drive. `HUB_BACKUP_DIR=off` turns backups off.
+
+**Restore**
+
+1. Stop the hub.
+2. Move the old `data` folder aside (don't delete it) and make a new, empty one.
+3. Copy the backup you want to `data/hub.sqlite`, and the backup's `files` folder to `data/files`:
+   ```sh
+   cp <backups>/hub-2026-01-31.sqlite data/hub.sqlite
+   cp -R <backups>/files data/files
+   ```
+4. If you still have the old `data` folder, copy back `agent.token`, `vapid.json`, `tools.json` (with `tools.lock.json` and `tools/`), `shells.json` and `peer-tokens/`. Backups leave these out. Without them the hub makes a new `agent.token`, which the companion has to read again, and each device has to turn notifications off and on.
+5. Start the hub.
+
+The new folder can have another name or be on another Mac: the hub still finds the files. To look at a backup without touching the real hub, put it in a folder of its own and start a second hub there: `HUB_DATA_DIR=<folder> HUB_PORT=8799 HUB_BACKUP_DIR=off HUB_REX_BIN=off bun hub/main.ts`.
 
 ## Expose it on your tailnet
 
@@ -188,13 +209,13 @@ The server must be named `hub`: Claude Code sets the channel's `source` from it.
 
 `MCP_PROTOCOL_NEGOTIATION=legacy` matters: stdio servers that negotiate MCP revision 2026-07-28 are not registered as channels.
 
-**Without the channel flag (unattended sessions).** `--dangerously-load-development-channels` asks for confirmation on every launch, which blocks a session that relaunches itself. Instead, load `channel/server.ts` as a plain MCP server with `HUB_INBOUND=off` (it then only sends), and have the agent run `bun channel/watch.ts` in the background (Claude Code's Bash `run_in_background`). The watcher waits for the next message, prints it as a `<channel>` tag, acks it and exits; the exit wakes the session, which reads the output and starts the watcher again. `examples/companion/` is set up this way.
+**Without the channel flag (unattended sessions).** `--dangerously-load-development-channels` asks for confirmation on every launch, which blocks a session that relaunches itself. Instead, load `channel/server.ts` as a plain MCP server with `HUB_INBOUND=off` (it then only sends), and have the agent run `bun channel/watch.ts` in the background (Claude Code's Bash `run_in_background`). The watcher waits for the next message, prints it as a `<channel>` tag, tells the hub it was handed over and exits; the exit wakes the session, which reads the output and starts the watcher again. The message counts as received at the agent's next sign of life (a message or a working status it sends), and is offered again after 2 minutes without one. `examples/companion/` is set up this way.
 
 ### What the agent sees and can do
 
-User messages arrive as `<channel source="hub" chat_id="hub" message_id=… kind=… thread=… user=… ts=…>`. Attachments come as local paths in `image_path` / `file_paths` (never in the text). A quote-reply adds `reply_to` and `reply_to_text`. An answer to a card arrives as `kind="answer"` with `answer_to`.
+User messages arrive as `<channel source="hub" chat_id="hub" message_id=… kind=… thread=… user=… ts=…>`. Attachments come as local paths in `image_path` / `file_paths` (never in the text). A quote-reply adds `reply_to` and `reply_to_text`. Topics named with `#` in the text add `topic_refs` (their ids, joined with `;`) and `topic_ref_titles`. An answer to a card arrives as `kind="answer"` with `answer_to`.
 
-Tools: `reply`, `ask` (question card: several questions, options with descriptions, a recommended one, preview images, always an "Other"), `approve` (Approve / Not yet / Change), `progress` (one live bubble; pings once when done), `react`, `resolve`, `history`, `set_threads`, `set_commands`, `set_peers`, `set_tasks`, `presence`, `schedule`, `timers`, `cancel_timer`.
+Tools: `reply`, `ask` (question card: several questions, options with descriptions, a recommended one, preview images, always an "Other"), `approve` (Approve / Not yet / Change), `progress` (one live bubble; pings once when done), `react`, `resolve`, `history`, `set_threads`, `topic` (rename, archive or reopen one topic, or move messages into it), `set_commands`, `set_peers`, `set_tasks`, `presence`, `schedule`, `timers`, `cancel_timer`.
 
 ### Notes from other sessions, and timers
 
@@ -211,7 +232,7 @@ The agent publishes two lists, and the app only displays them:
 
 Each incoming message has a sender line: the agent's icon and name for its own words; for a message it passed on from a session (`source` set to the session's name), that session's project icon and "Notes App · via <agent>". The hub finds the project from the peers list, or from the session's name, and saves it with the message.
 
-Delivery is durable: the hub keeps every user message until the adapter acks it, which it does after the notification is written. Anything sent while the session was down arrives when it comes back.
+Delivery is durable: the hub keeps every user message until the agent has it. A channel inside the session acks each one once the notification is written; the watcher hands it over, and the agent's next sign of life confirms it. Anything sent while the session was down arrives when it comes back.
 
 ### Background tasks
 
@@ -239,7 +260,7 @@ If your agent sessions run in [herdr](https://herdr.dev) or [Rex](https://superl
 - **Push.** When a session starts waiting, the hub sends a push (at most one per session per 2 minutes) that opens its screen.
 - **Safety.** Only a short list of keys is accepted, every key press and prompt is logged in the `pane_actions` table, and the hub never runs a shell: it calls the herdr or Rex CLI with an argument list. See the security note above: whoever unlocks the app can type into these sessions.
 
-**Shells (off by default).** With `HUB_SHELLS=on` (or `rex` / `herdr` to pick where new ones open; `on` = Rex if there is one, else herdr), a Claude session's screen gets *Open terminal*: a new shell in that session's folder (it must be inside the allowed folders: `HUB_ICON_ROOTS`, default your home folder). Optionally (`"share": true` in `shells.json`), Sessions also gets *Share a terminal*: it lists the plain terminals already open on the machine (no agent running, never a pane the hub has seen running an agent or one named after an agent, in an allowed folder), in Rex and herdr, and shows the one you tap. Only these are ever shown; every other plain shell stays hidden. Opening, listing and sharing need the passkey lock on and a fresh Face ID; typing needs Face ID again after 5 minutes without a command or after the app was in the background. A command goes one line at a time, and a risky one (deleting, `sudo`, `git push`, `curl | sh`, `kill`, redirecting into a file…) comes back as a confirm card first: a speed bump, not a sandbox. The key bar gets ^C. An opened shell is a login zsh started through `env -i` with a short environment (no `HUB_*` settings; your `~/.zshenv` still runs); it ends when you leave it in the app, after 10 minutes idle, and when the hub restarts. A shared terminal is yours: the same events only stop sharing it, and it keeps running. A pane stops being a shell as soon as its shell process changes or an agent starts in it. At most one opened shell per project and two shells in all. Every open, share, command, key, close and unshare is kept in `pane_actions`. Optional `data/shells.json` (`HUB_SHELLS_FILE`): `{"deny": ["<folder name>"], "share": true}` takes a folder out, or turns sharing on (`projects` sets a project's folder for `POST /api/shells {project}`).
+**Shells (off by default).** With `HUB_SHELLS=on` (or `rex` / `herdr` to pick where new ones open; `on` = Rex if there is one, else herdr), a Claude session's screen gets *Open terminal*: a new shell in that session's folder (it must be inside the allowed folders: `HUB_ICON_ROOTS`, default your home folder). Optionally (`"share": true` in `shells.json`), Sessions also gets *Share a terminal*: it lists the plain terminals already open on the machine (no agent running, never a pane the hub has seen running an agent or one named after an agent, in an allowed folder), in Rex and herdr, and shows the one you tap. Only these are ever shown; every other plain shell stays hidden. Opening, listing and sharing need the passkey lock on and a fresh Face ID; typing needs Face ID again after 5 minutes without a command or after the app was in the background. A command goes one line at a time, and a risky one (deleting, `sudo`, `git push`, `curl | sh`, `kill`, redirecting into a file…) comes back as a confirm card first: a speed bump, not a sandbox. The key bar gets ^C. An opened shell is a login zsh started through `env -i` with a short environment (no `HUB_*` settings; your `~/.zshenv` still runs); it ends when you leave it in the app, after 10 minutes idle (a running command counts as use, for up to 2 hours), and when the hub restarts. A shared terminal is yours: the same events only stop sharing it, and it keeps running. A pane stops being a shell as soon as its shell process changes or an agent starts in it. At most one opened shell per project and two shells in all. Every open, share, command, key, close and unshare is kept in `pane_actions`. Optional `data/shells.json` (`HUB_SHELLS_FILE`): `{"deny": ["<folder name>"], "share": true}` takes a folder out, or turns sharing on (`projects` sets a project's folder for `POST /api/shells {project}`).
 
 ### Claude usage (optional)
 
@@ -276,6 +297,7 @@ In `--hook` mode it reads the hook JSON (`{"hook_event_name": "PreToolUse", "too
 - `UserPromptSubmit` → thinking
 - `PreToolUse` → working with a label: Bash → "Running a command", Read/Grep/Glob → "Reading files", Edit/Write → "Editing files", WebSearch/WebFetch → "Searching the web", Agent → "Asking a helper", another MCP tool → "Using <server>"; the hub's own tools (`mcp__hub__*`) leave the state alone
 - `Stop` → idle
+- `SessionStart` and `SessionEnd` → idle, and the hub offers messages again that were handed over but not read yet (a session that crashed)
 
 Add this to the agent's `.claude/settings.json`, with the path to your checkout:
 
@@ -284,12 +306,28 @@ Add this to the agent's `.claude/settings.json`, with the path to your checkout:
   "hooks": {
     "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "bun /path/to/bebop/scripts/presence.ts --hook", "timeout": 3 }] }],
     "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "bun /path/to/bebop/scripts/presence.ts --hook", "timeout": 3 }] }],
-    "Stop": [{ "hooks": [{ "type": "command", "command": "bun /path/to/bebop/scripts/presence.ts --hook", "timeout": 3 }] }]
+    "Stop": [{ "hooks": [{ "type": "command", "command": "bun /path/to/bebop/scripts/presence.ts --hook", "timeout": 3 }] }],
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "bun /path/to/bebop/scripts/presence.ts --hook", "timeout": 3 }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "bun /path/to/bebop/scripts/presence.ts --hook", "timeout": 3 }] }]
   }
 }
 ```
 
 The script reads `HUB_URL` and `HUB_TOKEN_FILE` (by default `data/agent.token` in the same checkout).
+
+## Tools
+
+A tool is a web app shown beside a topic or a project (a whiteboard, a notebook). It ships a `bebop-tool.json`, and what you post from it reaches the agent as a message. `examples/tools/` has two small ones.
+
+Install only tools you trust. A tool on the hub's own host name (another port of the same machine) can't write to the hub as you, but the browser does send its server the hub's unlock cookie. Give a tool you didn't write a host name of its own.
+
+```sh
+bun run tools add examples/tools/hello --origin http://localhost:8790 --port 8790 --run   # a folder, used in place
+bun run tools add https://example.com/kite.git#v1.0 --origin https://kite.example.com     # a git repo, pinned to its commit
+bun run tools list
+```
+
+`add` shows the exact commands a tool would run and asks first; `install <id>` runs its install steps, `update <id>` moves a git tool to a newer commit, `remove <id>` drops it. With `--run` the hub starts the tool's server itself. The list is `tools.json` in the data folder; the hub reads it when it starts, so restart the hub after a change. The manifest is described in `SPEC.md` (Tools).
 
 ## Environment
 
@@ -311,12 +349,18 @@ The script reads `HUB_URL` and `HUB_TOKEN_FILE` (by default `data/agent.token` i
 | `HUB_ICON_ROOTS` | (home folder) | colon-separated folders a peer's project `path` must be inside for its icon to be shown; terminals open only inside them too |
 | `HUB_SHELLS` | (off) | `on`, `rex` or `herdr`: shells on demand and shared terminals (see Shells); optional overrides in `HUB_SHELLS_FILE` (default `<data dir>/shells.json`) |
 | `HUB_TOOLS_FILE` | `<data dir>/tools.json` | the tools to load (see Tools); `bun run tools` uses it too, and keeps `tools.lock.json` and git clones (`tools/<id>/`) beside it |
-| `HUB_PUBLIC_ORIGIN` | (unset) | the app's origin(s) from outside, e.g. `https://<machine>.<tailnet>.ts.net`: given to `run: true` tools as `BEBOP_HUB_ORIGIN`, and refused as a tool origin |
+| `HUB_PUBLIC_ORIGIN` | (unset) | the app's origin(s) from outside, e.g. `https://<machine>.<tailnet>.ts.net`: the pages that may send messages (without it the hub goes by the address the browser asked for), given to `run: true` tools as `BEBOP_HUB_ORIGIN`, and refused as a tool origin |
 | `HUB_AGENT_ID` | the agent name in lowercase | the agent's id, given to tools (Board's answerer) |
 | `HUB_BOARD_ORIGIN` | (unset) | deprecated: loads Board (board-host v1) at this origin as a built-in tool; list it in tools.json instead |
 | `HUB_USER_NAME` | `You` | the user's name, given to tools for their posts |
+| `HUB_BACKUP_DIR` | `<data dir>/backups` | where daily backups go: a folder that is there already (see Backups); `off` turns them off |
 | `HUB_USAGE_DIR` | `~/.claude/rate-limits` | where the optional status line step keeps your Claude plan's usage (see Claude usage); `off` hides it |
-| `HUB_URL`, `HUB_TOKEN_FILE` | see above | read by the channel adapter |
+| `HUB_URL`, `HUB_TOKEN_FILE` | see above | read by the channel adapter, the watcher and `channel/check.ts` |
+| `HUB_INBOUND` | (on) | channel adapter: `off` serves the tools only and leaves incoming messages to the watcher |
+| `HUB_WATCH_SETTLE_MS` | `2000` | watcher: how long it waits for more messages after the first |
+| `HUB_WATCH_FAIL_AFTER` | `5` | watcher: failed connects in a row before it stops and says so (`--patient` keeps trying) |
+| `BEBOP_HUB_URL` | `http://127.0.0.1:8787` | the hub `bebop tell` sends to |
+| `BEBOP_DATA_DIR` | `data/` in the same checkout | where `bebop tell` finds its project's token |
 
 ## HTTP API (short)
 
@@ -324,7 +368,24 @@ User side (Tailscale login): `GET /api/messages?thread=&before=&after=&around=&d
 
 Peer side (`Authorization: Bearer <data/peer-tokens/<project>.token>`): `POST /peer/tell {text, files?, thread?, session?}`, nothing else.
 
-Agent side (`Authorization: Bearer <data/agent.token>`; refused if the request came through `tailscale serve`): `GET /agent/stream` (SSE of un-acked user messages), `POST /agent/ack`, `POST /agent/handed` (a watcher's hand-off: received at the agent's next sign of life, offered again after 2 min), `POST /agent/probe`, `GET /agent/version`, `POST /agent/send`, `POST /agent/update`, `POST /agent/react`, `POST /agent/threads`, `POST /agent/threads/:id`, `POST /agent/topics`, `POST /agent/topics/project` (the project of topics no longer listed), `POST /agent/commands`, `POST /agent/peers`, `POST /agent/presence`, `POST /agent/tasks`, `POST /agent/resolve`, `POST|GET /agent/timers`, `POST /agent/timers/cancel`, `POST|GET /agent/peer-tokens`, `POST /agent/peer-tokens/revoke`, `GET /agent/history`, `GET /agent/file/:id`, `GET /agent/tools` (each tool's id, name, origin, scope, ref keys, CLI path and instructions).
+Agent side (`Authorization: Bearer <data/agent.token>`; refused if the request came through `tailscale serve`): `GET /agent/stream` (SSE of un-acked user messages), `POST /agent/ack`, `POST /agent/handed` (a watcher's hand-off: received at the agent's next sign of life, offered again after 2 min), `POST /agent/probe`, `GET /agent/version`, `POST /agent/upload` (multipart; the ids go in `files`), `POST /agent/send`, `POST /agent/update`, `POST /agent/react`, `POST /agent/threads`, `POST /agent/threads/:id`, `POST /agent/threads/:id/messages` (move messages into it), `POST /agent/projects/:name/link` (its Open app link), `POST /agent/topics`, `POST /agent/topics/project` (the project of topics no longer listed), `POST /agent/commands`, `POST /agent/peers`, `POST /agent/presence`, `POST /agent/tasks`, `POST /agent/resolve`, `POST|GET /agent/timers`, `POST /agent/timers/cancel`, `POST|GET /agent/peer-tokens`, `POST /agent/peer-tokens/revoke`, `GET /agent/history`, `GET /agent/file/:id`, `GET|POST /agent/companion`, `GET|POST /agent/icon`, `GET /agent/tools` (each tool's id, name, origin, scope, ref keys, CLI path and instructions).
+
+## Publishing the app
+
+At first the hub serves `web/` itself, so a file you save is live on the phone at once. To put only finished versions on the phone:
+
+- `bun run app publish` copies `web/` to `data/app/<version>-<hash>/`, and the hub serves that copy from then on. It refuses a version whose files don't parse, aren't all there, or changed without a new version number. With a folder (`bun run app publish ../other/web`) it takes that one.
+- `bun run app back` returns to the copy before it.
+- `bun run app` says what is live, and `bun run app direct` goes back to serving `web/`.
+
+No restart is needed. Close and reopen the app to get the new copy.
+
+## Tests
+
+- `bun test`: the quick suite (hub, channel, helpers). Needs nothing else.
+- `bun run test:browser`: the app in a real browser, WebKit at iPhone size and Chromium at desktop size (`test/browser/`). Each test starts its own hub on a free port with a temporary data folder. It needs Node and Playwright's browsers (`bunx playwright install webkit chromium`, once). One test: `bun run test:browser -g "two quick sends"`.
+- `BEBOP_REPO=/path/to/checkout bun run test:browser` tests the `hub/` and `web/` of another checkout (with its dependencies installed).
+- `fixedBug('<ids>', …)` marks a check for a bug the review of 22 December found. It has to hold like any other.
 
 ## License
 

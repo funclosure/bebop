@@ -2,25 +2,33 @@
 //   user side  (/, /api/*, /files/*)  authenticated by tailscale serve's login header
 //   agent side (/agent/*)             authenticated by a bearer token in data/agent.token
 import type { Server } from 'bun'
-import { mkdirSync, existsSync, readFileSync, writeFileSync, copyFileSync, statSync, chmodSync, rmSync, realpathSync, renameSync } from 'fs'
-import { open } from 'fs/promises'
+import { mkdirSync, existsSync, readFileSync, writeFileSync, copyFileSync, statSync, chmodSync, readdirSync, rmSync, realpathSync, renameSync } from 'fs'
+import { open, type FileHandle } from 'fs/promises'
 import { join, extname, basename, normalize, isAbsolute, relative, resolve, sep } from 'path'
 import { randomBytes, timingSafeEqual, createHash } from 'crypto'
 import { openDb, INBOUND, type MessageRow, type FileRow, type Sender } from './db'
-import { videoSize, type Size } from './media'
+import { cleanType, servedAs, videoSize, type Size } from './media'
+import { shellResponse, squeezed } from './shell'
+import { appDir } from './published'
+import { thumbnailer } from './thumbs'
 import { usageReader } from './usage'
 import { parseAt, parseRepeat, nextDue, localIso, type TimerRow } from './clock'
 import { markParams, markShapes, markSvg, hash } from '../web/mark.js'
 import { rasterize, encodePng } from './raster'
 import { boundaryOf, streamMultipart } from './multipart'
-import { loadVapid, sendPushToAll, type PushPayload } from './push'
+import { needsList, createNeedsWatch } from './attention'
+// @ts-ignore: plain JS, shared with the app
+import { parseDialog, questionKey } from '../web/dialog.js'
+import { loadVapid, pushStatus, sendPushTest, sendPushToAll, type PushPayload } from './push'
 import { iconResolver, type IconSource } from './icons'
 import { homedir, tmpdir } from 'os'
 import { findTranscript, readTranscript, readTranscriptAfter } from './transcript'
 import { createShells, loadShellsConfig, riskOf, ShellError, type Shells, type ShellBackend } from './shells'
-import { herdrProvider, rexProvider, rexShellBackend, herdrShellBackend, combinedProvider, createPaneWatcher, PaneError, stripAnsi, PANE_KEYS, PANE_MAX_KEYS, PANE_PROMPT_MAX, PANE_TEXT_BAD, type PaneProvider, type Pane } from './panes'
+import { herdrProvider, rexProvider, rexShellBackend, herdrShellBackend, combinedProvider, createPaneWatcher, PaneError, stripAnsi, PANE_KEYS, PANE_MAX_KEYS, PANE_PROMPT_MAX, PANE_TEXT_BAD, type PaneProvider, type Pane, type RexBin, type Runner } from './panes'
 import { runTranscriber } from './transcribe'
+import { createBackups } from './backup'
 import { createLock, type LockOptions } from './lock'
+import { expectedOrigins, foreignSite } from './origin'
 import { updateChecker, roleFromSoul, modelLabel, tilde, companionFiles, readCompanionFile, validFolder, type CompanionInfo } from './companion'
 import { loadTools, boardShim, instanceIdFor, toolUrls, OVERVIEW_PAGE, DESK, toolInstructions, superviseTools, type Tool, type SuperviseOptions } from './tools'
 
@@ -46,12 +54,14 @@ export type HubOptions = {
   presenceTtlMs?: number
   /** How long a message handed to a watcher waits for a sign of life before it's offered again (default 2 min). */
   redeliverMs?: number
+  /** Small versions of pictures (hub/thumbs.ts): another converter, for tests. */
+  thumbs?: { sips?: string; run?: Runner }
   /** Path to the herdr binary: turns panes on (v0.6). Unset = /api/panes* are 404. */
   herdrBin?: string
   /** Passed to herdr as HERDR_SOCKET_PATH. */
   herdrSocket?: string
   /** Path to the Rex CLI: its agent sessions join herdr's (or stand alone). */
-  rexBin?: string
+  rexBin?: string | RexBin
   /** The tools file (see tools.ts; default <dataDir>/tools.json). */
   toolsFile?: string
   /** The origins the app is reached at from outside (HUB_PUBLIC_ORIGIN, e.g. the tailscale serve URL). Given to tools as BEBOP_HUB_ORIGIN; no tool may use one. */
@@ -88,6 +98,10 @@ export type HubOptions = {
   usageDir?: string
   /** Passkey lock timing and relying party (see lock.ts). */
   lock?: LockOptions
+  /** Tests: how long a timer that couldn't fire waits for its next try (default 15 s). */
+  timerRetryMs?: number
+  /** Where daily backups go (HUB_BACKUP_DIR): a folder that is there already, 'off', or unset = <dataDir>/backups. */
+  backupDir?: string
   /** Tests: replaces Web Push delivery. */
   sendPush?: (payload: PushPayload) => void
   log?: (msg: string) => void
@@ -100,6 +114,26 @@ const AGENT_KINDS = new Set(['text', 'progress', 'question', 'approval'])
 const SEARCH_TYPES: Record<string, string> = {
   photo: `fl.mime LIKE 'image/%'`, video: `fl.mime LIKE 'video/%'`, audio: `fl.mime LIKE 'audio/%'`,
   file: `fl.mime NOT LIKE 'image/%' AND fl.mime NOT LIKE 'video/%' AND fl.mime NOT LIKE 'audio/%'`,
+}
+
+/**
+ * The search query. LIKE decides what matches (its case rule is ASCII only, and % and _ are literal),
+ * but its ESCAPE keeps SQLite from using the trigram index. So words of 3 or more characters also go
+ * to MATCH, which finds at least the same rows, newest first, without reading the rest. In one topic
+ * the topic's own rows are fewer than a common word's, so there it reads those instead.
+ */
+export function searchQuery({ terms, mime, thread, before, limit }: { terms: string[]; mime?: string; thread?: string | null; before?: number; limit: number }) {
+  const where = terms.map(() => `f.body LIKE ? ESCAPE '\\'`)
+  const args: (string | number)[] = terms.map(t => `%${t.replace(/[\\%_]/g, c => '\\' + c)}%`)
+  const indexed = thread ? [] : terms.filter(t => [...t].length >= 3 && !t.includes('\0'))
+  const id = indexed.length ? 'f.rowid' : 'm.id'
+  if (indexed.length) { where.push('messages_fts MATCH ?'); args.push(indexed.map(t => `"${t.replaceAll('"', '""')}"`).join(' AND ')) }
+  if (mime) where.push(`EXISTS (SELECT 1 FROM json_each(m.body_json, '$.files') j JOIN files fl ON fl.id = j.value WHERE ${mime})`)
+  if (thread) { where.push('m.thread = ?'); args.push(thread) }
+  if (before) { where.push(`${id} < ?`); args.push(before) }
+  const sql = `SELECT m.*, f.body AS search_body FROM messages_fts f ${indexed.length ? 'CROSS JOIN' : 'JOIN'} messages m ON m.id = f.rowid
+    WHERE ${where.join(' AND ')} ORDER BY ${id} DESC LIMIT ${limit}`
+  return { sql, args }
 }
 
 const json = (data: unknown, status = 200) =>
@@ -142,11 +176,18 @@ const safeExt = (name: string) => {
   return e.length > 1 && e.length <= 10 ? e : ''
 }
 const newId = () => randomBytes(12).toString('base64url')
+/** An upload still coming in: `.uploading-<id>` in the files folder (no kept file starts with a dot). */
+const UPLOADING = '.uploading-'
 
 const TOOL_REF_TEXT_MAX = 200
 
 // A note telling the agent the user moved or cancelled a timer: delivered, never shown in the app.
 const HIDDEN_TIMER_NOTE = `NOT (kind = 'timer' AND json_extract(body_json, '$.change') IS NOT NULL)`
+/** Each topic's last activity, from the (thread, id) index: a step per topic and its newest row, never the whole history. */
+export const TOPIC_LAST = `WITH RECURSIVE t(thread) AS (SELECT MIN(thread) FROM messages
+    UNION ALL SELECT (SELECT MIN(thread) FROM messages WHERE thread > t.thread) FROM t WHERE t.thread IS NOT NULL)
+  SELECT * FROM (SELECT t.thread, (SELECT ts FROM messages WHERE thread = t.thread AND kind != 'reaction' AND ${HIDDEN_TIMER_NOTE} ORDER BY id DESC LIMIT 1) AS updated FROM t)
+  WHERE updated IS NOT NULL`
 
 const snippet = (s: unknown, n: number) => (typeof s === 'string' ? s : '').replace(/\s+/g, ' ').trim().slice(0, n)
 
@@ -155,13 +196,15 @@ export function createHub(opts: HubOptions) {
   const dataDir = opts.dataDir
   const filesDir = join(dataDir, 'files')
   mkdirSync(filesDir, { recursive: true, mode: 0o700 })
+  // Uploads cut off by a crash or a power cut.
+  for (const f of readdirSync(filesDir)) if (f.startsWith(UPLOADING)) try { rmSync(join(filesDir, f)) } catch {}
   const db = openDb(join(dataDir, 'hub.sqlite'), log)
   const vapid = loadVapid(join(dataDir, 'vapid.json'))
   const vapidSubject = opts.vapidSubject ?? 'mailto:bebop@example.com'
   const agentName = opts.agentName ?? 'Bebop'
   const allowed = (opts.allowedLogins ?? []).filter(Boolean)
   const maxUpload = (opts.maxUploadMB ?? 2048) * 1024 * 1024
-  const webDir = opts.webDir ?? join(import.meta.dir, '..', 'web')
+  const webDir = () => opts.webDir ?? appDir(dataDir, join(import.meta.dir, '..', 'web')) // the published copy, if there is one
   // The code this hub runs: its checkout's commit when it started, so a tool can tell whether
   // the running hub is older than the checkout (and needs a restart).
   const codeVersion = (() => {
@@ -200,6 +243,9 @@ export function createHub(opts: HubOptions) {
   if (allowed.length === 0) log('hub: HUB_ALLOWED_LOGINS is not set: dev mode, allowing direct localhost requests without a Tailscale login header')
 
   const userClients = new Set<SSEClient>()
+  const lean = new WeakSet<SSEClient>() // apps that asked for `threads-changed` instead of the whole list
+  const streamDone = new WeakMap<SSEClient, () => void>() // tells the lock a stream closed
+  const lockTimer = setInterval(() => lock.sweep(), opts.lock?.sweepMs ?? 60_000)
   const agentClients = new Map<SSEClient, Set<number>>()
 
   // ---------- queries ----------
@@ -222,7 +268,13 @@ export function createHub(opts: HubOptions) {
     unarchive: db.query(`UPDATE thread_meta SET state = NULL WHERE id = ? AND state = 'archived'`),
   }
   const getMsg = (id: number) => q.get.get(id) as MessageRow | null
-  const getFile = (id: string) => q.file.get(id) as FileRow | null
+  /** The row keeps the file's full path from when it came in. In a data folder that was restored or
+   *  moved, the file is in this folder's files/, under the same name. */
+  const getFile = (id: string) => {
+    const f = q.file.get(id) as FileRow | null
+    const here = f && join(filesDir, basename(f.path))
+    return f && here && here !== f.path && existsSync(here) ? { ...f, path: here } : f
+  }
   const bodyOf = (r: MessageRow) => JSON.parse(r.body_json)
 
   function reactionsFor(ids: number[]): Map<number, { emoji: string; sender: string }[]> {
@@ -328,36 +380,61 @@ export function createHub(opts: HubOptions) {
     return out
   }
 
-  const broadcastUser = (event: string, data: unknown) => { for (const c of userClients) c.send(event, data) }
+  const broadcastUser = (event: string, data: unknown) => {
+    // The topic list is long and changes often: the app is told so and asks for it (compressed, once for several changes).
+    for (const c of userClients) event === 'threads' && lean.has(c) ? c.send('threads-changed', {}) : c.send(event, data)
+    if (event === 'message' || event === 'update' || event === 'threads' || event === 'panes') needs.touch()
+  }
+  // What needs the user, as one list (hub/attention.ts). Whatever changed it was announced above.
+  const needsNow = () => needsList(db, panes?.current().panes ?? [], present)
+  const needs = createNeedsWatch({ list: needsNow, send: items => { for (const c of userClients) c.send('needs', { items }) }, log })
 
   // Received means read. A watcher (channel/watch.ts) only hands messages over: it prints them
   // and exits, and the session reads its output later, if it's still alive. So /agent/handed
   // just notes the hand-off; the agent's next sign of life (a hook's presence, a reply, any
   // other agent POST; never a stream connecting) marks them delivered. One not confirmed within
-  // redeliverMs is offered again, flagged redelivered. In memory: after a hub restart they're
-  // simply offered again. A channel running inside the session acks directly (/agent/ack).
+  // redeliverMs is offered again, flagged redelivered. So is one handed to a session that has ended
+  // since: a hook from another session (its id comes with it) means nobody read it, once per message.
+  // The table remembers hand-offs, so what a hub restart offers again is flagged too. A channel running inside the session acks directly (/agent/ack).
   const redeliverMs = opts.redeliverMs ?? 2 * 60_000
-  const handed = new Map<number, number>()      // message id → when a watcher got it
-  const redelivered = new Set<number>()
+  const handed = new Map<number, { at: number; session: string | null }>() // message id → when a watcher got it, and in which session
+  const redelivered = new Set<number>((db.query(`SELECT h.id FROM handoffs h JOIN messages m ON m.id = h.id WHERE m.delivered_at IS NULL`).all() as { id: number }[]).map(x => x.id))
+  const forgetHandoffs = (ids: number[]) => { for (const id of ids) { handed.delete(id); redelivered.delete(id); db.query('DELETE FROM handoffs WHERE id = ?').run(id) } }
+  // Kept over a hub restart: else the first session to speak after it couldn't be told from the one before.
+  let agentSession = (db.query("SELECT value FROM settings WHERE key = 'agent_session'").get() as { value: string } | null)?.value ?? null
+  /** A hook names its session. Another one than at the hand-off: that session ended before it read them. */
+  let heard = false // a hook has named its session since the hub started; until then a watcher's own word counts more than the remembered one
+  function agentIn(req: Request) {
+    const session = req.headers.get('x-agent-session')?.slice(0, 80) || null, edge = req.headers.get('x-agent-edge')
+    // Starting or ending, it has read nothing since the hand-off: a session resumed after a crash has the same id.
+    if (edge === 'start' || edge === 'end') for (const id of [...handed.keys()]) offerAgain(id, `was handed over right before the session's ${edge}`)
+    if (session) heard = true
+    if (!session || session === agentSession) return
+    agentSession = session
+    db.query("INSERT OR REPLACE INTO settings (key, value) VALUES ('agent_session', ?)").run(session)
+    for (const [id, h] of handed) if (h.session && h.session !== session && !redelivered.has(id)) offerAgain(id, 'was handed to a session that has ended')
+  }
+  function offerAgain(id: number, why: string) {
+    const r = getMsg(id)
+    handed.delete(id)
+    if (!r || r.delivered_at != null) return
+    redelivered.add(id)
+    log(`hub: message ${id} ${why}; offering it again`)
+    // Streams open now (one started after the hand-off skipped it) get it.
+    for (const sent of agentClients.values()) sent.delete(id)
+    deliverToAgents(r)
+  }
   function confirmHanded() {
     if (!handed.size) return
     const ids = [...handed.keys()]
-    handed.clear()
-    for (const id of ids) redelivered.delete(id)
+    forgetHandoffs(ids)
     db.query(`UPDATE messages SET delivered_at = ? WHERE ${INBOUND} AND delivered_at IS NULL AND id IN (${ids.map(() => '?').join(',')})`).run(Date.now(), ...ids)
   }
   const redeliverTimer = setInterval(() => {
     const now = Date.now()
-    for (const [id, at] of handed) {
+    for (const [id, { at }] of handed) {
       if (now - at < redeliverMs) continue
-      handed.delete(id)
-      const r = getMsg(id)
-      if (!r || r.delivered_at != null) continue
-      redelivered.add(id)
-      log(`hub: message ${id} wasn't confirmed within ${Math.round(redeliverMs / 1000)} s of its hand-off; offering it again`)
-      // Streams open now (one started after the hand-off skipped it) get it.
-      for (const sent of agentClients.values()) sent.delete(id)
-      deliverToAgents(r)
+      try { offerAgain(id, `wasn't confirmed within ${Math.round(redeliverMs / 1000)} s of its hand-off`) } catch (e) { log(`hub: offering message ${id} again failed: ${(e as Error)?.message ?? e}`) }
     }
   }, Math.max(50, Math.min(15_000, redeliverMs / 4)))
 
@@ -372,25 +449,33 @@ export function createHub(opts: HubOptions) {
 
   function insert(m: { sender: Sender; kind: string; body: unknown; thread?: string | null; source?: string | null; reply_to?: number | null; login?: string | null; client_id?: string | null }): MessageRow {
     const source = m.source ?? null
-    const row = q.insert.get({
-      ts: Date.now(), sender: m.sender, source, thread: m.thread ?? null, kind: m.kind,
-      body: JSON.stringify(m.body), reply_to: m.reply_to ?? null, login: m.login ?? null, client_id: m.client_id ?? null,
-      source_project: m.sender === 'agent' && source ? sourceProjects()(source) : null,
-    }) as MessageRow
-    if (row.kind !== 'reaction') {
-      indexMsg(row)
+    const source_project = m.sender === 'agent' && source ? sourceProjects()(source) : null
+    let back = false
+    // The row, its search text and a thread coming back: all or none.
+    const row = db.transaction(() => {
+      const r = q.insert.get({
+        ts: Date.now(), sender: m.sender, source, thread: m.thread ?? null, kind: m.kind,
+        body: JSON.stringify(m.body), reply_to: m.reply_to ?? null, login: m.login ?? null, client_id: m.client_id ?? null,
+        source_project,
+      }) as MessageRow
+      if (r.kind === 'reaction') return r
+      indexMsg(r)
       // A new message in an archived thread brings it back. A reaction is not a new message, and
       // a peer's note or a timer is not one for the user: they stay quiet.
-      if (row.thread && (row.sender === 'user' || row.sender === 'agent') && q.unarchive.run(row.thread).changes) broadcastUser('threads', threads())
-      if (row.sender === 'agent') setFocus(row.thread)
-    }
+      back = !!r.thread && (r.sender === 'user' || r.sender === 'agent') && q.unarchive.run(r.thread).changes > 0
+      return r
+    })()
+    if (back) broadcastUser('threads', threads())
+    if (row.sender === 'agent' && row.kind !== 'reaction') setFocus(row.thread)
     return row
   }
 
   /** Every body change goes through here, so the search index follows edits and answers. */
   function saveBody(id: number, body: unknown, edited: number | null) {
-    q.setBody.run(JSON.stringify(body), edited, id)
-    indexMsg(getMsg(id)!)
+    db.transaction(() => {
+      q.setBody.run(JSON.stringify(body), edited, id)
+      indexMsg(getMsg(id)!)
+    })()
   }
 
   // ---------- search index ----------
@@ -423,14 +508,24 @@ export function createHub(opts: HubOptions) {
     }
   }
 
+  let toldNoDevices = false
   function sendPush(payload: PushPayload) {
+    payload = { ...payload, needs: needsNow().length } // the number on the app's icon
     if (opts.sendPush) return opts.sendPush(payload)
     void sendPushToAll(db, vapid, vapidSubject, payload).then(res => {
       if (res.removed) log(`push: removed ${res.removed} expired subscription(s)`)
-    })
+      // Said once until a device registers: nobody gets the user's notifications meanwhile.
+      if (!res.devices && !toldNoDevices) log('push: no device is registered, so nobody was notified')
+      toldNoDevices = !res.devices
+    }).catch(e => log(`push: failed: ${(e as Error)?.message ?? e}`))
   }
-  const pushFor = (r: MessageRow, text: string) =>
-    sendPush({ title: r.source ?? agentName, body: snippet(text, 120) || 'New message', thread: r.thread, id: r.id })
+  const pushFor = (r: MessageRow, text: string) => {
+    const body = snippet(text, 120) || 'New message'
+    if (r.kind !== 'question' && r.kind !== 'approval') return sendPush({ title: r.source ?? agentName, body, thread: r.thread, id: r.id })
+    // A card has its own notification: a later message in its topic doesn't take its place.
+    const topic = r.thread ? (q.meta.get(r.thread) as { title: string | null } | null)?.title : null
+    sendPush({ title: `Needs you: ${topic ?? r.source ?? agentName}`, body, thread: r.thread, id: r.id, tag: `card:${r.id}`, card: true })
+  }
 
   const pushText = (kind: string, body: any) =>
     kind === 'question' ? (body.questions?.map((x: any) => x.prompt).join(' · ') ?? 'Question')
@@ -460,8 +555,24 @@ export function createHub(opts: HubOptions) {
     }
     const ip = server.requestIP(req)?.address ?? ''
     const local = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1'
-    if (!login && local) return 'local'
+    // Something between this Mac's browser and the hub (a tunnel, a proxy, a web page behind another
+    // name) comes from localhost too, but says so: only a plain request to localhost itself is let in.
+    const name = (req.headers.get('host') ?? '').replace(/:\d+$/, '')
+    const proxied = ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-real-ip', 'cf-connecting-ip', 'tailscale-funnel-request'].some(h => req.headers.has(h))
+    if (!login && local && !proxied && /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(name)) return 'local'
     return err(403, 'forbidden')
+  }
+
+  // One check for every route that changes something, so none can be forgotten (see origin.ts).
+  const refusedSites = new Set<string>()
+  function ownPage(req: Request, path: string): Response | null {
+    const site = foreignSite(req, publicOrigins)
+    if (!site) return null
+    if (!refusedSites.has(site) && refusedSites.size < 50) {
+      refusedSites.add(site)
+      log(`hub: refused ${req.method} ${path.slice(0, 100)} from another site: ${site.slice(0, 200)} (the app is at ${expectedOrigins(req).join(' or ')}; if that was the app, set HUB_PUBLIC_ORIGIN to its address)`)
+    }
+    return json({ error: 'only the app itself may do that', code: 'other_site' }, 403)
   }
 
   function agentAuth(req: Request): boolean {
@@ -474,6 +585,13 @@ export function createHub(opts: HubOptions) {
   }
 
   // ---------- user handlers ----------
+  /** Tells the app and the agent of a new row, and answers with it. */
+  function sent(row: MessageRow, deliver = true): Response {
+    const out = present([row])[0]
+    broadcastUser('message', out)
+    if (deliver) deliverToAgents(row)
+    return json(out, 201)
+  }
   async function postUserMessage(req: Request, login: string): Promise<Response> {
     let b: any
     try { b = await req.json() } catch { return err(400, 'invalid json') }
@@ -497,15 +615,16 @@ export function createHub(opts: HubOptions) {
       // Dictated: the text came from a voice note (one of the files) and may be refined.
       if (b.dictation && typeof b.dictation.file === 'string' && files.includes(b.dictation.file))
         body.dictation = { file: b.dictation.file, refined: !!b.dictation.refined }
+      // Topics named in the text with "#": which ones were meant. Only topics that exist, and whose name stands in the text.
+      const refs = (Array.isArray(b.refs) ? b.refs.slice(0, 20) : []).filter((r: any) => typeof r?.id === 'string' && typeof r.title === 'string' && r.title.trim() && r.title.length <= 300 && text.includes(`#${r.title}`) && threadExists(r.id))
+      if (refs.length) body.refs = refs.map((r: any) => ({ id: r.id, title: r.title }))
       // Posted from a tool beside the topic: which tool and instance, and the tool's own refs, so the agent can answer there.
       // A project tool's post goes into the topic its page belongs to.
       const placed = toolRef(b.tool, thread) ?? legacyBoardRef(b.board, thread)
       if (placed && 'error' in placed) return err(400, placed.error)
       if (placed) { body.tool = placed.ref; thread = placed.thread }
       const row = insert({ sender: 'user', kind: 'text', body, thread, reply_to, login, client_id })
-      broadcastUser('message', present([row])[0])
-      deliverToAgents(row)
-      return json(present([row])[0], 201)
+      return sent(row)
     }
 
     if (b.kind === 'voice') {
@@ -514,10 +633,9 @@ export function createHub(opts: HubOptions) {
       const duration = Number.isFinite(b.duration) && b.duration >= 0 ? Math.round(b.duration * 10) / 10 : null
       const body = { files: [file.id], duration, transcript: null, transcript_status: transcribeCmd ? 'pending' : 'off' }
       const row = insert({ sender: 'user', kind: 'voice', body, thread, reply_to, login, client_id })
-      broadcastUser('message', present([row])[0])
-      if (transcribeCmd) void transcribe(row.id)
-      else deliverToAgents(row)
-      return json(present([row])[0], 201)
+      const res = sent(row, !transcribeCmd)
+      if (transcribeCmd) void transcribeSafe(row.id)
+      return res
     }
 
     const target = Number.isInteger(b.to) ? getMsg(b.to) : null
@@ -537,16 +655,23 @@ export function createHub(opts: HubOptions) {
     // A card takes one outcome: the first answer, dismissal or resolve to land wins.
     if (tb.answered != null) return err(409, 'already answered')
     if (tb.resolved) return err(409, 'already closed')
+    // The card and the agent's row together or not at all: a card marked answered whose answer never
+    // reached the agent couldn't be answered again.
+    const outcome = (body: unknown) => {
+      const row = db.transaction(() => {
+        saveBody(target.id, tb, target.edited_at)
+        return insert({ sender: 'user', kind: 'answer', body, thread: target.thread, reply_to: null, login, client_id })
+      })()
+      broadcastUser('update', present([getMsg(target.id)!])[0])
+      return sent(row)
+    }
     // Dismissed: the user closed the card without answering. Approves nothing, so no Face ID.
     if (b.dismiss === true) {
       tb.resolved = { by: 'user', at: Date.now() }
-      saveBody(target.id, tb, target.edited_at)
-      const row = insert({ sender: 'user', kind: 'answer', body: { to: target.id, dismissed: true }, thread: target.thread, reply_to: null, login, client_id })
-      broadcastUser('update', present([getMsg(target.id)!])[0])
-      broadcastUser('message', present([row])[0])
-      deliverToAgents(row)
-      return json(present([row])[0], 201)
+      return outcome({ to: target.id, dismissed: true })
     }
+    // The app may say which edit of the card was on screen: an answer to an older text isn't taken.
+    if (b.edited_at !== undefined && (b.edited_at ?? null) !== target.edited_at) return json({ error: 'the card changed', code: 'card_changed' }, 409)
     // An approval gates a risky action: it needs a fresh Face ID even while unlocked.
     if (target.kind === 'approval' && !lock.steppedUp(req)) return err(403, 'stepup required')
     const answers = b.answers
@@ -564,12 +689,8 @@ export function createHub(opts: HubOptions) {
       else if (a && typeof a.other === 'string') { tb.answered = 'Other'; tb.answered_note = a.other }
       else return err(400, 'answers.approval required')
     }
-    saveBody(target.id, tb, target.edited_at)
-    const row = insert({ sender: 'user', kind: 'answer', body: { to: target.id, answers }, thread: target.thread, reply_to: null, login, client_id })
-    broadcastUser('update', present([getMsg(target.id)!])[0])
-    broadcastUser('message', present([row])[0])
-    deliverToAgents(row)
-    return json(present([row])[0], 201)
+    // With an approval's answer: the words that were approved.
+    return outcome({ to: target.id, answers, ...(target.kind === 'approval' ? { prompt: tb.prompt, ...(tb.detail ? { detail: tb.detail } : {}) } : {}) })
   }
 
   // A tool's ref on a message: a loaded tool, the instance this topic (or project) has for it, and
@@ -783,9 +904,11 @@ export function createHub(opts: HubOptions) {
     broadcastUser('update', present([done])[0])
     deliverToAgents(done) // released either way: with a transcript, or after a failure/timeout without one
   }
+  // Runs with no one waiting for it: a failure here is a log line, and the note is tried again at the next start.
+  const transcribeSafe = (id: number) => transcribe(id).catch(e => log(`hub: transcript for ${id}: ${(e as Error)?.message ?? e}`))
   // Voice notes still pending from before a restart: transcribe them again, or release them.
   for (const r of db.query(`SELECT id FROM messages WHERE kind = 'voice' AND json_extract(body_json, '$.transcript_status') = 'pending'`).all() as { id: number }[]) {
-    if (transcribeCmd) void transcribe(r.id)
+    if (transcribeCmd) void transcribeSafe(r.id)
     else {
       const m = getMsg(r.id)!, b = bodyOf(m)
       b.transcript_status = 'off'
@@ -815,49 +938,69 @@ export function createHub(opts: HubOptions) {
   async function upload(req: Request): Promise<Response> {
     const boundary = boundaryOf(req.headers.get('content-type'))
     if (!boundary || !req.body) return err(400, 'multipart/form-data expected')
-    const saved: FileRow[] = []
-    const pending: string[] = []
+    // A part goes into a hidden file (UPLOADING) and gets its own name and its row only once the whole
+    // body is in: a dropped connection leaves nothing behind. Every handle is closed on every way
+    // out; one left to the garbage collector takes the whole hub down.
+    const parts: { row: FileRow; tmp: string; fh: FileHandle; mime: string | null; open: boolean }[] = []
+    const shut = async (p: (typeof parts)[number]) => { if (p.open) { p.open = false; await p.fh.close() } }
     try {
       await streamMultipart(req.body, boundary, async h => {
         if (h.name !== 'file' || h.filename == null) return null
         const id = newId()
         const name = (h.filename || 'file').replace(/[\/\\\0]/g, '_').slice(0, 200)
-        const path = join(filesDir, id + safeExt(name))
-        const fh = await open(path, 'w', 0o600)
-        pending.push(path)
-        let size = 0
+        const path = join(filesDir, id + safeExt(name)), tmp = join(filesDir, UPLOADING + id)
+        const part = { row: { id, name, mime: '', size: 0, path, ts: 0 }, tmp, fh: await open(tmp, 'wx', 0o600), mime: cleanType(h.contentType), open: true }
+        parts.push(part)
         return {
-          async write(chunk) { size += chunk.length; await fh.write(chunk) },
-          async end() {
-            await fh.close()
-            const mime = h.contentType && h.contentType !== 'application/octet-stream' ? h.contentType : (Bun.file(path).type.split(';')[0] || 'application/octet-stream')
-            const row = { id, name, mime, size, path, ts: Date.now() }
-            q.insertFile.run(id, name, mime, size, path, row.ts)
-            saved.push(row)
-          },
+          async write(chunk) { part.row.size += chunk.length; await part.fh.write(chunk) },
+          end: () => shut(part),
         }
       }, maxUpload)
+      for (const { row, tmp, mime } of parts) {
+        renameSync(tmp, row.path)
+        row.mime = mime && mime !== 'application/octet-stream' ? mime : (Bun.file(row.path).type.split(';')[0] || 'application/octet-stream')
+        row.ts = Date.now()
+      }
+      db.transaction(() => { for (const { row: f } of parts) q.insertFile.run(f.id, f.name, f.mime, f.size, f.path, f.ts) })()
     } catch (e) {
+      for (const p of parts) {
+        await shut(p).catch(() => {})
+        for (const f of [p.tmp, p.row.path]) try { rmSync(f, { force: true }) } catch {}
+      }
       return err(400, String((e as Error).message ?? e))
     }
-    if (!saved.length) return err(400, 'no file field')
-    return json(saved.map(fileMeta), 201)
+    if (!parts.length) return err(400, 'no file field')
+    return json(parts.map(p => fileMeta(p.row)), 201)
   }
 
+  // GET /files/<id>?w=480: a small version for a tile (hub/thumbs.ts), or the file itself when it has none.
+  const thumbs = thumbnailer({ cacheDir: join(dataDir, 'thumbs'), ...opts.thumbs })
+  async function serveThumb(req: Request, id: string, w: number): Promise<Response> {
+    const f = getFile(id)
+    const t = f && existsSync(f.path) ? await thumbs.get(f, w) : 'original'
+    if (t && t !== 'original') {
+      return new Response(Bun.file(t.path), { headers: {
+        'content-type': t.type, 'content-length': String(statSync(t.path).size), 'cache-control': 'private, max-age=31536000, immutable', 'x-content-type-options': 'nosniff',
+      } })
+    }
+    const res = serveFile(req, id, false)
+    if (!t) res.headers.set('cache-control', 'private, max-age=60') // making it failed this once: ask again soon
+    return res
+  }
   function serveFile(req: Request, id: string, download: boolean): Response {
     const f = getFile(id)
     if (!f || !existsSync(f.path)) return err(404, 'not found')
     const file = Bun.file(f.path)
     const size = file.size
+    const { type, sandbox } = servedAs(f.mime)
     const headers: Record<string, string> = {
-      'content-type': f.mime,
+      'content-type': type,
       'accept-ranges': 'bytes',
       'cache-control': 'private, max-age=31536000, immutable',
       'content-disposition': `${download ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(f.name)}`,
       'x-content-type-options': 'nosniff',
     }
-    // Uploaded HTML or SVG must not run as this origin.
-    if (/html|svg|xml|javascript/.test(f.mime)) headers['content-security-policy'] = "sandbox; default-src 'none'; img-src 'self'; style-src 'unsafe-inline'"
+    if (sandbox) headers['content-security-policy'] = "sandbox; default-src 'none'; img-src 'self'; style-src 'unsafe-inline'"
     const range = req.headers.get('range')
     const m = range && /^bytes=(\d*)-(\d*)$/.exec(range.trim())
     if (m && (m[1] || m[2])) {
@@ -881,7 +1024,7 @@ export function createHub(opts: HubOptions) {
     const thread = url.searchParams.get('thread')
     const before = Number(url.searchParams.get('before')) || 0
     const after = Number(url.searchParams.get('after')) || 0
-    const limit = Math.min(Math.max(Number(url.searchParams.get('limit')) || 50, 1), 200)
+    const limit = Math.min(Math.max(Math.trunc(Number(url.searchParams.get('limit'))) || 50, 1), 200)
     const where = [`kind != 'reaction'`, HIDDEN_TIMER_NOTE]
     const args: (string | number)[] = []
     if (thread) { where.push('thread = ?'); args.push(thread) }
@@ -920,22 +1063,18 @@ export function createHub(opts: HubOptions) {
   // `before` pages further back. Each hit is a normal message plus a `snippet` around the
   // first match.
   function search(url: URL): Response {
-    const query = (url.searchParams.get('q') ?? '').trim().slice(0, 200)
-    const thread = url.searchParams.get('thread')
-    const before = Number(url.searchParams.get('before')) || 0
-    const limit = Math.min(Math.max(Number(url.searchParams.get('limit')) || 30, 1), 100)
-    const terms = [...new Set(query.split(/\s+/).filter(Boolean))].slice(0, 8)
+    const limit = Math.min(Math.max(Math.trunc(Number(url.searchParams.get('limit'))) || 30, 1), 100)
+    const terms = searchTerms(url.searchParams.get('q'))
     // ?type=photo|video|audio|file: only messages with such an attachment; without words, the latest of them.
     const mime = SEARCH_TYPES[url.searchParams.get('type') ?? '']
     if (!terms.length && !mime) return json([])
-    const where = terms.map(() => `f.body LIKE ? ESCAPE '\\'`)
-    const args: (string | number)[] = terms.map(t => `%${t.replace(/[\\%_]/g, c => '\\' + c)}%`)
-    if (mime) where.push(`EXISTS (SELECT 1 FROM json_each(m.body_json, '$.files') j JOIN files fl ON fl.id = j.value WHERE ${mime})`)
-    if (thread) { where.push('m.thread = ?'); args.push(thread) }
-    if (before) { where.push('m.id < ?'); args.push(before) }
-    const rows = db.query(`SELECT m.*, f.body AS search_body FROM messages_fts f JOIN messages m ON m.id = f.rowid
-      WHERE ${where.join(' AND ')} ORDER BY m.id DESC LIMIT ${limit}`).all(...args) as (MessageRow & { search_body: string })[]
+    const rows = searchRows({ terms, mime, thread: url.searchParams.get('thread'), before: Number(url.searchParams.get('before')) || 0, limit })
     return json(present(rows).map((m, i) => ({ ...m, snippet: snippetAround(rows[i].search_body, terms) })))
+  }
+  const searchTerms = (q: string | null) => [...new Set((q ?? '').trim().slice(0, 200).split(/\s+/).filter(Boolean))].slice(0, 8)
+  function searchRows({ terms, mime, thread, before, limit }: { terms: string[]; mime?: string; thread?: string | null; before?: number; limit: number }) {
+    const { sql, args } = searchQuery({ terms, mime, thread, before, limit })
+    return db.query(sql).all(...args) as (MessageRow & { search_body: string })[]
   }
   function snippetAround(text: string, terms: string[], n = 140): string {
     const flatText = text.replace(/\s+/g, ' ').trim()
@@ -959,20 +1098,32 @@ export function createHub(opts: HubOptions) {
     const line = text.replace(/^@[\p{L}\p{M}\p{N}_.-]+ /u, '').split('\n').map(l => l.trim()).find(Boolean)
     return line ? (line.length > 60 ? `${line.slice(0, 59).trimEnd()}…` : line) : null
   }
+  // The list, kept until the database changes: every open app asks for it after each agent message.
+  // total_changes() counts this connection's writes, data_version moves with anyone else's.
+  const dbVersion = () => `${(db.query('SELECT total_changes() AS n').get() as { n: number }).n}:${(db.query('PRAGMA data_version').get() as { data_version: number }).data_version}`
+  let kept: { at: string; list: ReturnType<typeof readThreads> } | null = null
   function threads() {
+    if (db.inTransaction) return readThreads() // it may still roll back
+    const at = dbVersion()
+    if (kept?.at !== at) kept = { at, list: readThreads() }
+    return kept!.list
+  }
+  /** For the app: a topic's log lines only while it has no messages, the one place they show. */
+  const leanThreads = () => { const t = threads(); return { ...t, threads: t.threads.map(x => x.last == null || !x.history.length ? x : { ...x, history: [] }) } }
+  function readThreads() {
     const metas = db.query('SELECT * FROM thread_meta').all() as { id: string; title: string | null; state: string | null; updated: number | null; lane: string | null; detail: string | null; history: string | null; project: string | null; closed: number | null }[]
-    const stats = db.query(`SELECT thread, MAX(ts) AS updated FROM messages WHERE thread IS NOT NULL AND kind != 'reaction' AND ${HIDDEN_TIMER_NOTE} GROUP BY thread`).all() as { thread: string; updated: number }[]
+    const stats = db.query(TOPIC_LAST).all() as { thread: string; updated: number }[]
     const all = lastRead('*')
     const map = new Map<string, { id: string; title: string; state: string | null; lane: string | null; detail: string | null; history: string[]; project: string | null; closed?: true; updated: number; last: number | null; unread: number }>()
     // closed: the topic left the agent's list (its task closed) but keeps its project; the app files it under Other.
-    for (const m of metas) map.set(m.id, { id: m.id, title: m.title ?? m.id, state: m.state, lane: m.lane, detail: m.detail, history: m.history ? m.history.split('\n') : [], project: m.project, ...(m.closed && m.project ? { closed: true as const } : {}), updated: m.updated ?? 0, last: null, unread: 0 })
+    for (const m of metas) map.set(m.id, { id: m.id, title: m.title ?? m.id, state: m.state, lane: m.lane, detail: m.detail, history: m.history ? m.history.split('\n') : [], project: m.project, ...(m.closed && !m.id.startsWith(PROJECT_THREAD) ? { closed: true as const } : {}), updated: m.updated ?? 0, last: null, unread: 0 })
     for (const s of stats) {
       const t = map.get(s.thread) ?? { id: s.thread, title: s.thread, state: null, lane: null, detail: null, history: [], project: null, updated: 0, last: null, unread: 0 }
       t.updated = Math.max(t.updated, s.updated)
       t.last = s.updated
       map.set(s.thread, t)
     }
-    const unreadQ = db.query(`SELECT COUNT(*) AS n FROM messages WHERE sender = 'agent' AND kind != 'reaction' AND thread IS ? AND id > ?`)
+    const unreadQ = db.query(`SELECT COUNT(*) AS n FROM messages WHERE sender = 'agent' AND kind != 'reaction' AND thread IS ? AND id > ? AND id NOT IN (SELECT id FROM read_moved)`)
     // A project conversation is its own topic: its id says which project, so no task has to.
     for (const t of map.values()) if (t.id.startsWith(PROJECT_THREAD)) {
       delete t.closed
@@ -987,8 +1138,9 @@ export function createHub(opts: HubOptions) {
       if (t.title === t.id && o.title) t.title = o.title
     }
     for (const t of map.values()) t.unread = (unreadQ.get(t.id, Math.max(all, lastRead(t.id))) as { n: number }).n
+    const last = db.query(`SELECT ts FROM messages WHERE thread IS NULL AND sender = 'agent' AND kind != 'reaction' ORDER BY id DESC LIMIT 1`).get() as { ts: number } | null
     const general = (unreadQ.get(null, Math.max(all, lastRead(''))) as { n: number }).n
-    return { threads: [...map.values()].sort((a, b) => b.updated - a.updated), general_unread: general, projects: projectIcons(), project_links: projectLinks() }
+    return { threads: [...map.values()].sort((a, b) => b.updated - a.updated), general_unread: general, general_last: last?.ts ?? null, projects: projectIcons(), project_links: projectLinks() }
   }
 
   // ---------- peers' notes (/peer/tell) ----------
@@ -1025,7 +1177,7 @@ export function createHub(opts: HubOptions) {
     const data = realOr(dataDir)
     if (data && within(real, data)) throw new Error(`not allowed: ${p} is in the hub's data folder`)
     if (/\.token$/i.test(real)) throw new Error(`not allowed: ${p} is a token file`)
-    const roots = [...peerFolders(project), ...(opts.iconRoots ?? [join(homedir(), 'Workspace')]), '/tmp', tmpdir()]
+    const roots = [...peerFolders(project), ...(opts.iconRoots ?? [homedir()]), '/tmp', tmpdir()]
       .map(realOr).filter((r): r is string => !!r)
     const root = roots.filter(r => within(real, r)).sort((a, b) => b.length - a.length)[0]
     if (!root) throw new Error(`not allowed: ${p} is outside the project's folders, the icon roots and the temp folders`)
@@ -1151,39 +1303,59 @@ export function createHub(opts: HubOptions) {
       ? db.query(`SELECT * FROM timers WHERE state = 'scheduled' OR COALESCE(changed, fired, created) > ? ORDER BY state = 'scheduled' DESC, due, id`).all(Date.now() - 30 * 86_400_000)
       : db.query(`SELECT * FROM timers WHERE state = 'scheduled' ORDER BY due, id`).all()) as TimerRow[]
   }
+  const broadcastTimers = () => broadcastUser('timers', { timers: timerList().map(timerOut) })
   function timersChanged() {
-    broadcastUser('timers', { timers: timerList().map(timerOut) })
+    broadcastTimers()
     armClock()
   }
-  function armClock() {
+  // `atLeast`: after a failure, so a timer that can't fire now is not tried over and over.
+  function armClock(atLeast = 0) {
     clearTimeout(clockTimer)
     if (clockStopped) return
-    const next = (db.query(`SELECT MIN(due) AS due FROM timers WHERE state = 'scheduled'`).get() as { due: number | null }).due
-    if (next == null) return
-    // Look again at least every minute: a sleeping Mac or a clock change can make a long wait wrong.
-    clockTimer = setTimeout(fireDue, Math.max(0, Math.min(next - Date.now(), 60_000)))
+    let wait = 60_000
+    try {
+      const next = (db.query(`SELECT MIN(due) AS due FROM timers WHERE state = 'scheduled'`).get() as { due: number | null }).due
+      if (next == null) return
+      // Look again at least every minute: a sleeping Mac or a clock change can make a long wait wrong.
+      wait = Math.min(next - Date.now(), 60_000)
+    } catch (e) { log(`hub: timers: ${(e as Error)?.message ?? e}`) }
+    clockTimer = setTimeout(fireDue, Math.max(atLeast, wait))
   }
+  // Runs with no one to catch what it throws (that would end the hub): a timer that can't fire, say
+  // because another process holds the database, stays due and is tried again.
   function fireDue() {
-    const now = Date.now()
-    const due = db.query(`SELECT * FROM timers WHERE state = 'scheduled' AND due <= ? ORDER BY due, id`).all(now) as TimerRow[]
-    for (const t of due) {
-      const row = db.transaction(() => {
-        const fresh = getTimer(t.id)
-        if (!fresh || fresh.state !== 'scheduled' || fresh.due > now) return null // moved or cancelled meanwhile
-        const late = now - fresh.due > TIMER_LATE_MS
-        const body = { text: fresh.text, timer: fresh.id, due: fresh.due, fires: fresh.fires + 1, ...(fresh.repeat ? { repeat: fresh.repeat } : {}), ...(fresh.key ? { key: fresh.key } : {}), ...(late ? { late: true } : {}) }
-        const r = insert({ sender: 'clock', kind: 'timer', body, thread: fresh.thread })
-        const next = fresh.repeat ? nextDue(fresh.due, fresh.repeat, now) : null
-        db.query(`UPDATE timers SET fired = ?, fires = fires + 1, due = ?, state = ? WHERE id = ?`).run(now, next ?? fresh.due, next ? 'scheduled' : 'done', fresh.id)
-        return r
-      })()
-      if (!row) continue
-      if (now - t.due > TIMER_LATE_MS) log(`hub: timer ${t.id} was due ${localIso(t.due)}; fired late`)
-      broadcastUser('message', present([row])[0])
-      deliverToAgents(row)
+    let failed = false, fired = false
+    try {
+      for (const t of db.query(`SELECT * FROM timers WHERE state = 'scheduled' AND due <= ? ORDER BY due, id`).all(Date.now()) as TimerRow[]) {
+        try { fireTimer(t); fired = true } catch (e) {
+          failed = true
+          log(`hub: timer ${t.id} could not fire: ${(e as Error)?.message ?? e}; trying again`)
+          if (String((e as { code?: unknown })?.code).startsWith('SQLITE_BUSY')) break // each try waits out the busy timeout
+        }
+      }
+      if (fired) broadcastTimers()
+    } catch (e) {
+      failed = true
+      log(`hub: timers: ${(e as Error)?.message ?? e}; trying again`)
     }
-    if (due.length) timersChanged()
-    else armClock()
+    armClock(failed ? opts.timerRetryMs ?? 15_000 : 0)
+  }
+  function fireTimer(t: TimerRow) {
+    const now = Date.now()
+    const row = db.transaction(() => {
+      const fresh = getTimer(t.id)
+      if (!fresh || fresh.state !== 'scheduled' || fresh.due > now) return null // moved or cancelled meanwhile
+      const late = now - fresh.due > TIMER_LATE_MS
+      const body = { text: fresh.text, timer: fresh.id, due: fresh.due, fires: fresh.fires + 1, ...(fresh.repeat ? { repeat: fresh.repeat } : {}), ...(fresh.key ? { key: fresh.key } : {}), ...(late ? { late: true } : {}) }
+      const r = insert({ sender: 'clock', kind: 'timer', body, thread: fresh.thread })
+      const next = fresh.repeat ? nextDue(fresh.due, fresh.repeat, now) : null
+      db.query(`UPDATE timers SET fired = ?, fires = fires + 1, due = ?, state = ? WHERE id = ?`).run(now, next ?? fresh.due, next ? 'scheduled' : 'done', fresh.id)
+      return r
+    }).immediate()
+    if (!row) return
+    if (now - t.due > TIMER_LATE_MS) log(`hub: timer ${t.id} was due ${localIso(t.due)}; fired late`)
+    broadcastUser('message', present([row])[0])
+    deliverToAgents(row)
   }
   function timerInput(b: any): { text: string; due: number; repeat: string | null; thread: string | null; key: string | null } | string {
     const text = typeof b?.text === 'string' ? b.text.trim() : ''
@@ -1242,14 +1414,18 @@ export function createHub(opts: HubOptions) {
     if (rows.length) timersChanged()
     return json({ ok: true, cancelled: rows.length, ids: rows.map(t => t.id) })
   }
-  // The user moves (POST /api/timers/:id {at}) or cancels (POST /api/timers/:id/cancel) a timer.
+  // The user moves (POST /api/timers/:id {at}), cancels (/cancel) or skips once (/skip, a repeating one) a timer.
   // The agent hears of it: a kind "timer" note with change "moved" or "cancelled", by that login.
-  async function userTimer(req: Request, id: number, cancel: boolean, login: string): Promise<Response> {
+  async function userTimer(req: Request, id: number, what: 'move' | 'cancel' | 'skip', login: string): Promise<Response> {
+    const cancel = what === 'cancel'
     const t = getTimer(id)
     if (!t || t.state !== 'scheduled') return err(404, 'no scheduled timer with that id')
     const now = Date.now()
     let due = t.due
-    if (!cancel) {
+    if (what === 'skip') {
+      if (!t.repeat) return err(400, 'only a repeating timer can skip one')
+      due = nextDue(t.due, t.repeat, Math.max(now, t.due))
+    } else if (!cancel) {
       const b = await req.json().catch(() => null) as { at?: unknown } | null
       const at = parseAt(b?.at)
       if (at == null) return err(400, AT_HELP)
@@ -1259,7 +1435,7 @@ export function createHub(opts: HubOptions) {
     }
     const row = db.transaction(() => {
       db.query(`UPDATE timers SET state = ?, due = ?, changed_by = 'user', changed = ? WHERE id = ?`).run(cancel ? 'cancelled' : 'scheduled', due, now, id)
-      const body = { timer: id, text: t.text, change: cancel ? 'cancelled' : 'moved', due, ...(cancel ? {} : { was: t.due }), ...(t.repeat ? { repeat: t.repeat } : {}), ...(t.key ? { key: t.key } : {}), by: login }
+      const body = { timer: id, text: t.text, change: cancel ? 'cancelled' : 'moved', due, ...(cancel ? {} : { was: t.due }), ...(what === 'skip' ? { skipped: true } : {}), ...(t.repeat ? { repeat: t.repeat } : {}), ...(t.key ? { key: t.key } : {}), by: login }
       return insert({ sender: 'clock', kind: 'timer', body, thread: t.thread, login })
     })()
     deliverToAgents(row)
@@ -1272,9 +1448,15 @@ export function createHub(opts: HubOptions) {
     let b: any
     try { b = await req.json() } catch { return err(400, 'invalid json') }
     if (!b || !AGENT_KINDS.has(b.kind)) return err(400, 'kind must be text, progress, question or approval')
+    // The same client_id again (a retry whose first answer was lost): the message is there already.
+    // Kept with a prefix, so it never meets one of the app's.
+    const client_id = typeof b.client_id === 'string' && b.client_id ? `agent:${b.client_id.slice(0, 64)}` : null
+    const dup = client_id ? q.byClientId.get(client_id) as MessageRow | null : null
+    if (dup) return json({ id: dup.id, duplicate: true })
     const reply_to = Number.isInteger(b.reply_to) ? b.reply_to : null
     if (reply_to && !getMsg(reply_to)) return err(400, 'reply_to not found')
     let thread: string | null = typeof b.thread === 'string' && b.thread ? b.thread : null
+    if (thread && thread.length > 200) return err(400, 'thread: 200 characters at most')
     if (!thread && reply_to) thread = getMsg(reply_to)!.thread
     const source = typeof b.source === 'string' && b.source ? b.source.slice(0, 100) : null
     let body: any
@@ -1323,7 +1505,7 @@ export function createHub(opts: HubOptions) {
     } catch (e) {
       return err(400, String((e as Error).message ?? e))
     }
-    const row = insert({ sender: 'agent', kind: b.kind, body, thread, source, reply_to })
+    const row = insert({ sender: 'agent', kind: b.kind, body, thread, source, reply_to, client_id })
     broadcastUser('message', present([row])[0])
     if (b.notify !== false && (b.kind !== 'progress' || body.done)) pushFor(row, pushText(b.kind, body))
     return json({ id: row.id }, 201)
@@ -1343,9 +1525,14 @@ export function createHub(opts: HubOptions) {
       edited = Date.now() // lets the client tell a live task from a stalled one
     } else if (row.kind === 'text') {
       if (typeof b.text === 'string' && b.text !== body.text) { body.text = b.text; edited = Date.now() }
-    } else if (row.kind === 'approval' || row.kind === 'question') {
-      if (typeof b.prompt === 'string' && row.kind === 'approval') { body.prompt = b.prompt; edited = Date.now() }
-      if (typeof b.detail === 'string' && row.kind === 'approval') { body.detail = b.detail; edited = Date.now() }
+    } else if (row.kind === 'approval') {
+      // What was approved stays as it was read.
+      if (body.answered != null) return err(409, 'already answered')
+      if (body.resolved) return err(409, 'already closed')
+      if (typeof b.prompt === 'string') { body.prompt = b.prompt; edited = Date.now() }
+      if (typeof b.detail === 'string') { body.detail = b.detail; edited = Date.now() }
+    } else if (row.kind === 'question') {
+      return err(400, 'a question cannot be edited: send a new one, then /agent/resolve this one with superseded_by')
     } else {
       return err(400, 'cannot update this kind')
     }
@@ -1392,21 +1579,21 @@ export function createHub(opts: HubOptions) {
     return json({ id: row.id }, 201)
   }
 
-  // Replacing the list keeps what was archived: a thread left out stays archived, and one
-  // listed without a state keeps 'archived'. An explicit state in the list wins.
+  // Titles and states for the threads listed; everything else about them (lane, detail, project,
+  // closed) and every thread left out stays as it is. One listed without a state keeps 'archived'
+  // and loses any other; an explicit state wins.
   async function agentThreads(req: Request): Promise<Response> {
     let b: any
     try { b = await req.json() } catch { return err(400, 'invalid json') }
     const list = Array.isArray(b) ? b : b?.threads
     if (!Array.isArray(list)) return err(400, 'array of threads expected')
     db.transaction(() => {
-      const archived = new Set((db.query(`SELECT id FROM thread_meta WHERE state = 'archived'`).all() as { id: string }[]).map(r => r.id))
-      db.exec(`DELETE FROM thread_meta WHERE state IS NOT 'archived'`)
       for (const t of list) {
         if (!t?.id) continue
         const id = String(t.id)
         const upd = typeof t.updated === 'number' ? t.updated : t.updated ? Date.parse(t.updated) || null : null
-        q.putMeta.run(id, t.title ? String(t.title) : null, t.state ? String(t.state) : archived.has(id) ? 'archived' : null, upd)
+        const cur = q.meta.get(id) as ThreadMeta | null
+        q.putMeta.run(id, t.title ? String(t.title) : cur?.title ?? null, t.state ? String(t.state) : cur?.state === 'archived' ? 'archived' : null, upd ?? cur?.updated ?? null)
       }
     })()
     broadcastUser('threads', threads())
@@ -1543,25 +1730,40 @@ export function createHub(opts: HubOptions) {
   }
 
   // A message that turned out to start its own topic: move it there, keeping ids and times.
-  // What moves was already seen where it was, so it doesn't come back as unread.
+  // What moves was already seen where it was, so it doesn't come back as unread. The topic's own
+  // read mark stays: it is "everything up to here", and would take waiting replies with it.
   async function agentMoveMessages(req: Request, id: string): Promise<Response> {
     const b = await req.json().catch(() => null) as { ids?: unknown } | null
     const ids = Array.isArray(b?.ids) ? b!.ids.filter(Number.isInteger) as number[] : []
     if (!ids.length) return err(400, 'ids expected')
+    return json({ ok: true, moved: moveMessages(ids, id).length })
+  }
+  /** The user files a message elsewhere: into a topic there is, the one it came from (which may be gone without it), or out of any. */
+  const cameFrom = new Map<number, Set<string>>()
+  async function userMoveMessages(req: Request): Promise<Response> {
+    const b = await req.json().catch(() => null) as { ids?: unknown; thread?: unknown } | null
+    const ids = Array.isArray(b?.ids) ? b!.ids.filter(Number.isInteger).slice(0, 200) as number[] : []
+    const thread = b?.thread === null ? null : typeof b?.thread === 'string' && b.thread ? b.thread : undefined
+    if (!ids.length || thread === undefined) return err(400, 'ids, and thread: a topic id or null')
+    if (thread != null && !ids.every(id => cameFrom.get(id)?.has(thread)) && !threads().threads.some(t => t.id === thread)) return err(404, 'no such topic')
+    for (const id of ids) { const from = getMsg(id)?.thread; if (from) cameFrom.set(id, (cameFrom.get(id) ?? new Set()).add(from)) }
+    const moved = moveMessages(ids, thread, true)
+    return json({ ok: true, moved: moved.length, messages: present(moved.map(id => getMsg(id)!)) })
+  }
+  function moveMessages(ids: number[], id: string | null, byUser = false): number[] {
     const marks = ids.map(() => '?').join(',')
     const moved = db.transaction(() => {
-      const n = db.query(`UPDATE messages SET thread = ? WHERE kind != 'reaction' AND id IN (${marks})`).run(id, ...ids).changes
-      if (n) {
-        db.query('INSERT INTO reads (thread, last_id) VALUES (?, ?) ON CONFLICT(thread) DO UPDATE SET last_id = MAX(last_id, excluded.last_id)').run(id, Math.max(...ids))
-        q.unarchive.run(id)
-      }
-      return n
+      const rows = db.query(`UPDATE messages SET thread = ? WHERE kind != 'reaction' AND id IN (${marks}) RETURNING id`).all(id, ...ids) as { id: number }[]
+      const seen = db.query('INSERT OR IGNORE INTO read_moved (id) VALUES (?)')
+      for (const r of rows) seen.run(r.id)
+      if (rows.length && id != null) q.unarchive.run(id)
+      return rows.map(r => r.id)
     })()
-    if (moved) {
+    if (moved.length) {
       broadcastUser('threads', threads())
-      broadcastUser('moved', { ids, thread: id })
+      broadcastUser('moved', { ids: moved, thread: id, ...(byUser ? { by: 'user' } : {}) })
     }
-    return json({ ok: true, moved })
+    return moved
   }
 
   // ---------- presence: is the agent thinking or working right now ----------
@@ -1730,8 +1932,8 @@ export function createHub(opts: HubOptions) {
   }
 
   // ---------- panes: agent sessions in a terminal multiplexer (off unless configured) ----------
-  // Reads are cheap; every write re-reads the list first, so only a pane that is an agent
-  // right now can be a target, and it is recorded in pane_actions.
+  // Reads take the watcher's list; every write asks its own pane first (paneTarget), so only a pane
+  // that is an agent right now can be a target, and it is recorded in pane_actions.
   let shells: Shells | null = null
   /** Every pane id seen running an agent since the hub started (never offered as a terminal to share). */
   const agentPanes = new Set<string>()
@@ -1739,13 +1941,19 @@ export function createHub(opts: HubOptions) {
     ...(opts.herdrBin ? [herdrProvider({ bin: opts.herdrBin, socket: opts.herdrSocket, shells: () => shells?.ids() ?? new Set() })] : []),
     ...(opts.rexBin ? [rexProvider({ bin: opts.rexBin, shells: () => shells?.ids() ?? new Set() })] : []),
   ]
-  const paneProvider = opts.paneProvider ?? (paneProviders.length ? combinedProvider(paneProviders) : null)
+  const paneNow = opts.paneTiming?.now ?? Date.now
+  if (opts.paneProvider) paneProviders.splice(0, paneProviders.length, opts.paneProvider)
+  const paneProvider = paneProviders.length ? combinedProvider(paneProviders, paneNow) : null
+  // The app asked about sessions in the last 30 s (an open one asks every 1.5 s): only then is the list read every 3 s.
+  const PANE_LOOK_MS = 30_000
+  let lastPaneLook = -Infinity
   const panes = paneProvider && createPaneWatcher({
     provider: paneProvider,
     watched: () => userClients.size > 0,
+    viewing: () => userClients.size > 0 && Date.now() - lastPaneLook < PANE_LOOK_MS,
     onChange: (list, updated) => {
       for (const p of list) if (p.agent !== 'shell') agentPanes.add(p.id)
-      broadcastUser('panes', { panes: withShellModes(list), updated: new Date(updated).toISOString() })
+      broadcastUser('panes', panesOut(list, updated))
       noteProjects(list.map(p => ({ project: p.project, path: p.cwd }))).catch(() => {})
     },
     onBlocked: p => sendPush({ title: (p.project ?? '').toLowerCase() === agentName.toLowerCase() ? agentName : p.title, body: 'Waiting for you', thread: null, id: null, tag: `pane:${p.id}`, pane: p.id, url: `/?pane=${encodeURIComponent(p.id)}` }),
@@ -1753,7 +1961,6 @@ export function createHub(opts: HubOptions) {
     log,
   })
   panes?.start()
-  const paneNow = opts.paneTiming?.now ?? Date.now
   // Shells (off unless HUB_SHELLS is set and there is a multiplexer to open them in).
   const shellAuth = opts.shellAuth ?? { lockOn: () => lock.enabled(), steppedUp: (r: Request) => lock.steppedUp(r) }
   let shellTimer: ReturnType<typeof setInterval> | undefined
@@ -1774,7 +1981,7 @@ export function createHub(opts: HubOptions) {
       const sh = createShells({ db, backends, folderOf, roots, log, now: opts.paneTiming?.now, share: cfg.share, denied: k => cfg.deny.has(k),
         neverShare: s => agentPanes.has(s.id) || /\b(claude|codex|gemini|opencode|aider)\b/i.test(s.title) })
       shells = sh
-      sh.onChange(() => { panes.refresh().catch(() => {}) })
+      sh.onChange(() => { panes.refresh({ full: true }).catch(() => {}) })
       sh.closeAll('hub restart').catch(() => {})
       shellTimer = setInterval(() => sh.sweep().catch(() => {}), 60_000)
       log(`hub: shells on (new ones in ${backends[0].name}; sharing ${cfg.share ? `on, from ${backends.map(b => b.name).join(' and ')}` : 'off'})`)
@@ -1787,6 +1994,11 @@ export function createHub(opts: HubOptions) {
     return list.map(p => p.agent === 'shell' ? (shells ? { ...p, shell: shells.get(p.id)?.mode ?? 'opened' } : p)
       : home && p.cwd?.replace(/\/+$/, '') === home ? { ...p, companion: true } : p)
   }
+  /** What the app gets: the sessions, and whether each multiplexer answers (its error stays in the log). */
+  const panesOut = (list: Pane[], updated: number) => ({
+    panes: withShellModes(list), updated: updated ? new Date(updated).toISOString() : null,
+    providers: paneProvider!.states().map(({ error, ...s }) => s),
+  })
   const shellErr = (e: unknown) => e instanceof ShellError ? json({ error: e.message, code: e.code }, e.status) : paneErr(e)
   const paneAction = (pane: string, title: string, action: string, payload: unknown, login: string) =>
     db.query('INSERT INTO pane_actions (ts, pane, title, action, payload, login) VALUES (?, ?, ?, ?, ?, ?)').run(Date.now(), pane, title, action, JSON.stringify(payload), login)
@@ -1804,7 +2016,7 @@ export function createHub(opts: HubOptions) {
         // From a session's screen: a shell in that session's folder.
         let at: string | null = null
         if (b?.pane != null) {
-          const p = await paneById(String(b.pane))
+          const p = await paneTarget(String(b.pane))
           if (!p || p.agent === 'shell') throw new ShellError('no_folder', 404, 'no such session')
           at = p.cwd ?? ''
         }
@@ -1839,13 +2051,37 @@ export function createHub(opts: HubOptions) {
 
   function paneErr(e: unknown): Response {
     if (!(e instanceof PaneError)) return err(502, String((e as Error)?.message ?? e))
-    const status = e.code === 'agent_blocked' ? 409 : e.code === 'agent_not_found' ? 404 : e.code === 'timeout' ? 504 : 502
+    const status = e.code === 'agent_blocked' ? 409 : e.code === 'agent_not_found' ? 404 : e.code === 'unreachable' ? 503 : e.code === 'timeout' ? 504 : 502
     return json({ error: e.message, code: e.code }, status)
   }
 
+  const writes = new Map<string, Promise<unknown>>()
+  function oneAtATime<T>(id: string, f: () => Promise<T>): Promise<T> {
+    const p = (writes.get(id) ?? Promise.resolve()).then(f, f)
+    const done = p.catch(() => {}).then(() => { if (writes.get(id) === done) writes.delete(id) })
+    writes.set(id, done)
+    return p
+  }
+
+  /** A pane to read (a screen, a transcript), from the list the watcher keeps, so a screen polled
+   *  every second starts no lists of its own; one older than PANE_READ_AGE (nobody was looking) has
+   *  the watcher read it again now. A pane not in it, such as a shell just opened, lists again. Null: it ended. One whose multiplexer
+   *  isn't answering may not have: 503 `unreachable`. */
+  const PANE_READ_AGE = 4000
   async function paneById(id: string) {
-    const list = await panes!.refresh()
-    return list.find(p => p.id === id) ?? null
+    const { panes: list, updated } = panes!.current()
+    const p = list.find(p => p.id === id)
+    if (p && paneNow() - updated > PANE_READ_AGE) panes!.wake(0, {})
+    return p ?? (await panes!.refresh({ full: true })).find(p => p.id === id) ?? goneOrSilent(id)
+  }
+  function goneOrSilent(id: string): null {
+    const silent = paneProvider!.silent(id)
+    if (silent) throw new PaneError('unreachable', `${silent} isn’t answering`)
+    return null
+  }
+  /** A pane to write to, asked right now and alone: another session that hangs can't hold up a tap. */
+  async function paneTarget(id: string) {
+    return await paneProvider!.check(id) ?? goneOrSilent(id)
   }
 
   // Which transcript a Claude session writes: its pid's session file, else the one live session in
@@ -1865,10 +2101,11 @@ export function createHub(opts: HubOptions) {
 
   async function panesApi(req: Request, url: URL, login: string): Promise<Response> {
     const path = url.pathname
+    lastPaneLook = Date.now()
     if (req.method === 'GET' && path === '/api/panes') {
-      try { await panes!.refresh() } catch (e) { return paneErr(e) }
+      try { await panes!.refresh({ full: true, retry: true }) } catch {} // none has answered yet: `providers` says so
       const cur = panes!.current()
-      return json({ panes: withShellModes(cur.panes), updated: new Date(cur.updated).toISOString() })
+      return json(panesOut(cur.panes, cur.updated))
     }
     const m = /^\/api\/panes\/([^/]{1,100})\/(screen|history|keys|prompt|text)$/.exec(path)
     if (!m) return err(404, 'not found')
@@ -1898,8 +2135,7 @@ export function createHub(opts: HubOptions) {
       try {
         const rawAfter = url.searchParams.get('after')
         const after = rawAfter != null && /^\d{1,15}$/.test(rawAfter) ? Number(rawAfter) : null
-        // The tail asks often: the list the watcher keeps will do (the screen's poll refreshes it).
-        const p = (after != null ? panes!.current().panes.find(x => x.id === id) : null) ?? await paneById(id)
+        const p = await paneById(id)
         if (!p) return err(404, 'pane not found')
         const t = await transcriptOf(p)
         if (!t) return json({ error: 'no transcript for this session', code: 'no_transcript' }, 404)
@@ -1936,7 +2172,7 @@ export function createHub(opts: HubOptions) {
       const pics = what === 'prompt' && Array.isArray(b?.files) ? (b.files as unknown[]).map(f => typeof f === 'string' ? getFile(f) : null) : []
       if (pics.length > PANE_PICTURES_MAX) return err(400, `files: at most ${PANE_PICTURES_MAX} pictures`)
       if (pics.some(f => !f || !f.mime.startsWith('image/'))) return err(400, 'files: pictures uploaded to the hub')
-      if (pics.length && (shell || (await paneById(id))?.agent === 'shell')) return err(400, 'a shell takes no pictures')
+      if (pics.length && shell) return err(400, 'a shell takes no pictures')
       if (typeof text !== 'string' || (!text.trim() && !pics.length) || text.length > PANE_PROMPT_MAX) return err(400, `text: 1 to ${PANE_PROMPT_MAX} characters`)
       if (what === 'text' && PANE_TEXT_BAD.test(text)) return err(400, 'text: no control characters (send Enter as a key)')
       if (shell && what === 'text') return err(400, 'a shell takes one command at a time')
@@ -1951,12 +2187,23 @@ export function createHub(opts: HubOptions) {
       const risk = what === 'prompt' ? riskOf(payload as string) : null
       if (risk && b?.confirm !== true) return json({ error: `this command ${risk}`, code: 'confirm', reason: risk }, 409)
     }
-    try {
-      const p = await paneById(id)
+    // One write at a time to a session, so two can't mix ("yes" and "no" typed into one line).
+    return await oneAtATime(id, async () => { try {
+      const p = await paneTarget(id)
       if (!p) return err(404, 'pane not found')
+      // An answer to a question says which one it saw. The screen is read again just before the keys: if
+      // it asks something else by now, or nothing, they'd answer what the user never read.
+      if (typeof b?.expect === 'string') {
+        const d = parseDialog(stripAnsi(await paneProvider!.screen(id, 150, { ansi: true })))
+        if (questionKey(d) !== b.expect || (Number.isInteger(b.cursor) && d?.cursor !== b.cursor)) {
+          log(`hub: pane ${id} ${p.title}: an answer by ${login} was for a question that has changed; not sent`)
+          return json({ error: 'the question changed', code: 'question_changed' }, 409)
+        }
+      }
       if (what === 'keys') await paneProvider!.keys(id, payload as string[])
       else if (what === 'text') await paneProvider!.text(id, payload as string)
       else await paneProvider!.prompt(id, payload as string)
+      panes!.wake(600, {}) // what it did shows soon
       db.query('INSERT INTO pane_actions (ts, pane, title, action, payload, login) VALUES (?, ?, ?, ?, ?, ?)')
         .run(Date.now(), id, p.title, what, JSON.stringify(payload), login)
       log(`hub: pane ${id} ${p.title} ${what === 'keys' ? `keys [${(payload as string[]).join(' ')}]` : `${what} (${(payload as string).length} chars)`} by ${login}`)
@@ -1964,22 +2211,41 @@ export function createHub(opts: HubOptions) {
     } catch (e) {
       log(`hub: pane ${id} ${what} by ${login} failed: ${(e as Error).message ?? e}`)
       return paneErr(e)
-    }
+    } })
   }
 
+  // The conversation as the agent reads it back, oldest first: the latest `limit` messages, or the
+  // ones before an id. `q` keeps the ones a search finds, each with its snippet.
   function agentHistory(url: URL): Response {
     const thread = url.searchParams.get('thread')
-    const limit = Math.min(Math.max(Number(url.searchParams.get('limit')) || 30, 1), 200)
-    const rows = (thread
-      ? db.query(`SELECT * FROM messages WHERE kind != 'reaction' AND thread = ? ORDER BY id DESC LIMIT ${limit}`).all(thread)
-      : db.query(`SELECT * FROM messages WHERE kind != 'reaction' ORDER BY id DESC LIMIT ${limit}`).all()) as MessageRow[]
-    const out = present(rows.reverse()).map(m => ({ ...m, files: m.files.map(f => ({ ...f, path: getFile(f.id)?.path })) }))
+    const before = Number(url.searchParams.get('before')) || 0
+    const limit = Math.min(Math.max(Math.trunc(Number(url.searchParams.get('limit'))) || 30, 1), 200)
+    const terms = searchTerms(url.searchParams.get('q'))
+    let rows: (MessageRow & { search_body?: string })[]
+    if (terms.length) rows = searchRows({ terms, thread, before, limit })
+    else {
+      const where = [`kind != 'reaction'`], args: (string | number)[] = []
+      if (thread) { where.push('thread = ?'); args.push(thread) }
+      if (before) { where.push('id < ?'); args.push(before) }
+      rows = db.query(`SELECT * FROM messages WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT ${limit}`).all(...args) as MessageRow[]
+    }
+    rows.reverse()
+    const out = present(rows).map((m, i) => ({
+      ...m, files: m.files.map(f => ({ ...f, path: getFile(f.id)?.path })),
+      ...(terms.length ? { snippet: snippetAround(rows[i].search_body ?? '', terms) } : {}),
+    }))
     return json(out)
   }
 
   // ---------- static ----------
-  // The app frames only its tools' origins, and nothing may frame the app.
-  const shellCsp = `frame-src 'self' ${[...new Set([...tools.values()].map(t => t.origin))].join(' ')}`.trim() + "; frame-ancestors 'none'"
+  // The page runs only the hub's own scripts and talks only to the hub: a hole in the message
+  // sanitizer must not reach the sessions it can type into. It shows only the hub's pictures (and
+  // ones it made itself), frames only its tools' origins, and nothing may frame it. Styles may be
+  // inline, since the app sets them that way.
+  const shellCsp = ["default-src 'none'", "script-src 'self'", "style-src 'self' 'unsafe-inline'", "img-src 'self' data: blob:", "media-src 'self' blob:",
+    "connect-src 'self'", "font-src 'self'", "manifest-src 'self'", "worker-src 'self'",
+    `frame-src 'self' ${[...new Set([...tools.values()].map(t => t.origin))].join(' ')}`.trim(),
+    "base-uri 'none'", "form-action 'self'", "frame-ancestors 'none'"].join('; ')
   // ---------- the app's icon: the mark made from the agent's name and a seed (web/mark.js) ----------
   // SVGs are drawn on each request; PNGs are drawn once per seed and kept in data/app-icons/.
   // Changing the seed (Settings → Appearance) changes every icon; iOS keeps a Home Screen icon
@@ -1993,13 +2259,12 @@ export function createHub(opts: HubOptions) {
   const iconSeed = () => Number((db.query("SELECT value FROM settings WHERE key = 'icon_seed'").get() as { value: string } | null)?.value ?? 0) || 0 // -1: the original mark
   const iconDir = join(dataDir, 'app-icons')
   try { rmSync(iconDir, { recursive: true, force: true }) } catch {} // drawn again on demand
-  function appIcon(path: string): Response | null {
+  function appIcon(req: Request, path: string): Response | null {
     const f = ICON_FILES[path]
     if (!f) return null
     const p = markParams(agentName, iconSeed())
-    const headers = { 'cache-control': 'no-cache' }
     const svg = markSvg(p, f.kind)
-    if (!f.size) return new Response(svg, { headers: { ...headers, 'content-type': 'image/svg+xml' } })
+    if (!f.size) return shellResponse(req, path, svg, 'image/svg+xml')
     // Keyed by the drawing itself, so a change to the mark's rules never serves an old PNG.
     const key = `${hash(svg).toString(36)}-${f.size}.png`
     const file = join(iconDir, key)
@@ -2008,7 +2273,7 @@ export function createHub(opts: HubOptions) {
       // An iOS Home Screen icon is square (iOS rounds it): the apple-touch one is full-bleed.
       writeFileSync(file, encodePng(rasterize(markShapes(p, f.kind), f.size), f.size, f.size))
     }
-    return new Response(Bun.file(file), { headers: { ...headers, 'content-type': 'image/png' } })
+    return shellResponse(req, path, readFileSync(file), 'image/png')
   }
   // ---------- the companion (Settings → Companion; hub/companion.ts) ----------
   const updates = updateChecker(opts.checkout?.dir ?? join(import.meta.dir, '..'), { everyMs: opts.checkout?.everyMs })
@@ -2057,15 +2322,15 @@ export function createHub(opts: HubOptions) {
     return json({ ok: true, seed })
   }
 
-  function serveStatic(path: string): Response | null {
+  function serveStatic(req: Request, path: string): Response | null {
     if (path === '/' || path === '/index.html') {
-      const html = readFileSync(join(webDir, 'index.html'), 'utf8').replaceAll('{{NAME}}', escapeHtml(agentName))
-      return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache', 'content-security-policy': shellCsp } })
+      const html = readFileSync(join(webDir(), 'index.html'), 'utf8').replaceAll('{{NAME}}', escapeHtml(agentName))
+      return shellResponse(req, '/', html, 'text/html; charset=utf-8', { 'content-security-policy': shellCsp })
     }
-    const icon = appIcon(path)
+    const icon = appIcon(req, path)
     if (icon) return icon
     if (path === '/manifest.webmanifest') {
-      return new Response(JSON.stringify({
+      return shellResponse(req, path, JSON.stringify({
         name: agentName, short_name: agentName, start_url: './', scope: './', display: 'standalone',
         background_color: '#f6f5f2', theme_color: '#f6f5f2',
         icons: [
@@ -2074,13 +2339,13 @@ export function createHub(opts: HubOptions) {
           { src: 'icons/maskable-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
           { src: 'icons/icon.svg', sizes: 'any', type: 'image/svg+xml' },
         ],
-      }), { headers: { 'content-type': 'application/manifest+json', 'cache-control': 'no-cache' } })
+      }), 'application/manifest+json')
     }
     const rel = normalize(decodeURIComponent(path)).replace(/^\/+/, '')
     if (rel.startsWith('..') || rel.includes('\0')) return null
-    const full = join(webDir, rel)
-    if (!full.startsWith(webDir) || !existsSync(full) || !statSync(full).isFile()) return null
-    return new Response(Bun.file(full), { headers: { 'cache-control': 'no-cache' } })
+    const dir = webDir(), full = join(dir, rel)
+    if (!full.startsWith(dir) || !existsSync(full) || !statSync(full).isFile()) return null
+    return shellResponse(req, rel, readFileSync(full), Bun.file(full).type)
   }
 
   // ---------- routing ----------
@@ -2114,6 +2379,7 @@ export function createHub(opts: HubOptions) {
             for (const r of q.undelivered.all() as MessageRow[]) { sent.add(r.id); if (!handed.has(r.id)) c.send('message', forAgent(r), r.id) }
           }, c => { if (agentClients.delete(c)) listeningChanged() })
         }
+        if (method === 'POST' && path === '/agent/companion') agentIn(req)
         if (path === '/agent/icon' && (method === 'GET' || method === 'POST')) return iconApi(req)
         if (method === 'GET' && path === '/agent/version') return json({ commit: codeVersion, started: hubStarted })
         if (path === '/agent/companion' && (method === 'GET' || method === 'POST')) return agentCompanion(req)
@@ -2129,6 +2395,8 @@ export function createHub(opts: HubOptions) {
         // Any other agent POST is a sign of life: the session is running after the hand-off.
         // Except going idle: Stop and SessionEnd hooks report that, and SessionEnd also fires
         // when a session dies, which is exactly when a hand-off may have been lost.
+        // Nor does a session starting up, which reports its engine and model before it has read anything.
+        if (method === 'POST' && path !== '/agent/handed') agentIn(req)
         if (method === 'POST' && !['/agent/ack', '/agent/handed', '/agent/probe'].includes(path)) {
           const idle = path === '/agent/presence' && (await req.clone().json().catch(() => null))?.state === 'idle'
           if (!idle) confirmHanded()
@@ -2140,7 +2408,8 @@ export function createHub(opts: HubOptions) {
           if (newest) setFocus(newest.thread)
           const live = ids.length ? (db.query(`SELECT id FROM messages WHERE ${INBOUND} AND delivered_at IS NULL AND id IN (${ids.map(() => '?').join(',')})`).all(...ids) as { id: number }[]) : []
           const now = Date.now()
-          for (const { id } of live) handed.set(id, now)
+          const to = (!heard && req.headers.get('x-agent-session')?.slice(0, 80)) || agentSession
+          for (const { id } of live) { handed.set(id, { at: now, session: to }); db.query('INSERT OR REPLACE INTO handoffs (id, at) VALUES (?, ?)').run(id, now) }
           return json({ ok: true, handed: live.length })
         }
         if (method === 'POST' && path === '/agent/ack') {
@@ -2150,7 +2419,7 @@ export function createHub(opts: HubOptions) {
           const newest = ids.length ? db.query(`SELECT thread FROM messages WHERE sender = 'user' AND kind != 'reaction' AND delivered_at IS NULL AND id IN (${ids.map(() => '?').join(',')}) ORDER BY id DESC LIMIT 1`).get(...ids) as { thread: string | null } | null : null
           if (newest) setFocus(newest.thread)
           if (ids.length) db.query(`UPDATE messages SET delivered_at = ? WHERE ${INBOUND} AND delivered_at IS NULL AND id IN (${ids.map(() => '?').join(',')})`).run(Date.now(), ...ids)
-          for (const id of ids) { handed.delete(id); redelivered.delete(id) }
+          forgetHandoffs(ids)
           return json({ ok: true, acked: ids.length })
         }
         if (method === 'POST' && path === '/agent/send') return agentSend(req)
@@ -2194,6 +2463,8 @@ export function createHub(opts: HubOptions) {
 
       const login = userAuth(req, server)
       if (login instanceof Response) return login
+      const foreign = ownPage(req, path)
+      if (foreign) return foreign
 
       if (path.startsWith('/api/auth/')) return lock.handle(req, path, login)
       if (path.startsWith('/api/') || path.startsWith('/files/')) {
@@ -2202,11 +2473,18 @@ export function createHub(opts: HubOptions) {
       }
 
       if (path.startsWith('/api/')) {
-        if (method === 'GET' && path === '/api/messages') return listMessages(url)
+        if (method === 'GET' && path === '/api/messages') return squeezed(req, listMessages(url))
         if (method === 'POST' && path === '/api/messages') return postUserMessage(req, login)
+        if (method === 'POST' && path === '/api/messages/move') return userMoveMessages(req)
         if (method === 'POST' && path === '/api/upload') return upload(req)
         if (method === 'POST' && path === '/api/dictate') return dictate(req)
-        if (method === 'GET' && path === '/api/threads') return json(threads())
+        if (method === 'GET' && path === '/api/threads') {
+          if (url.searchParams.get('lean') !== '1') return squeezed(req, json(threads()))
+          // The app says which list it has: the same one isn't sent again (it asks on every return).
+          const list = leanThreads(), tag = Bun.hash(JSON.stringify(list)).toString(36)
+          return squeezed(req, json(url.searchParams.get('have') === tag ? { same: tag } : { ...list, tag }))
+        }
+        if (method === 'GET' && path === '/api/needs') return json({ items: needsNow() })
         if (method === 'GET' && path === '/api/search') return search(url)
         const ta = /^\/api\/threads\/([^/]{1,200})\/(archive|unarchive)$/.exec(path)
         const tt = /^\/api\/threads\/([^/]{1,200})\/tools\/([a-z0-9]{1,16})$/.exec(path)
@@ -2239,16 +2517,18 @@ export function createHub(opts: HubOptions) {
         if (method === 'GET' && path === '/api/tasks') return json(tasks())
         if (method === 'GET' && path === '/api/usage') return json(usage())
         if (method === 'GET' && path === '/api/timers') return json({ timers: timerList().map(timerOut) })
-        const tmr = /^\/api\/timers\/(\d{1,12})(\/cancel)?$/.exec(path)
+        const tmr = /^\/api\/timers\/(\d{1,12})(?:\/(cancel|skip))?$/.exec(path)
         if (method === 'POST' && tmr) {
           if (req.headers.get('x-hub-action') !== '1') return err(403, 'X-Hub-Action header required')
-          return userTimer(req, Number(tmr[1]), !!tmr[2], login)
+          return userTimer(req, Number(tmr[1]), (tmr[2] ?? 'move') as 'move' | 'cancel' | 'skip', login)
         }
         if (method === 'POST' && path === '/api/read') {
           const b = await req.json().catch(() => null) as { thread?: string | null; last_id?: number } | null
           if (!b || !Number.isInteger(b.last_id)) return err(400, 'last_id required')
           const key = b.thread === undefined || b.thread === '*' ? '*' : (b.thread ?? '')
-          db.query('INSERT INTO reads (thread, last_id) VALUES (?, ?) ON CONFLICT(thread) DO UPDATE SET last_id = MAX(last_id, excluded.last_id)').run(key, b.last_id!)
+          // Never past the newest message: a mark only goes up, so one too high would hide every later reply.
+          db.query('INSERT INTO reads (thread, last_id) VALUES (?, MIN(?, (SELECT COALESCE(MAX(id), 0) FROM messages))) ON CONFLICT(thread) DO UPDATE SET last_id = MAX(last_id, excluded.last_id)').run(key, b.last_id!)
+          broadcastUser('threads', threads()) // read here is read on the user's other devices too
           return json({ ok: true })
         }
         if (path === '/api/panes' || path.startsWith('/api/panes/')) return panes ? panesApi(req, url, login) : err(404, 'not found')
@@ -2257,17 +2537,20 @@ export function createHub(opts: HubOptions) {
         if (method === 'GET' && path === '/api/events') {
           return sseStream(server, req, c => {
             userClients.add(c)
-            lock.streamOpened(req)
+            if (url.searchParams.get('lean') === '1') lean.add(c)
+            streamDone.set(c, lock.streamOpened(req, () => { c.close(); userClients.delete(c) }))
             if (userClients.size === 1) panes?.wake() // switch to the fast poll now, not after the slow one
-          }, c => { if (userClients.delete(c)) lock.streamClosed(req) })
+          }, c => { if (userClients.delete(c)) streamDone.get(c)?.() })
         }
         if (method === 'GET' && path === '/api/push/key') return json({ key: vapid.publicKey })
         if (method === 'POST' && path === '/api/push/subscribe') {
           const b = await req.json().catch(() => null) as any
           const sub = b?.subscription ?? b
           if (!sub?.endpoint || !sub?.keys?.p256dh || !sub?.keys?.auth) return err(400, 'subscription expected')
-          db.query('INSERT INTO push_subs (endpoint, json, ts) VALUES (?, ?, ?) ON CONFLICT(endpoint) DO UPDATE SET json = excluded.json, ts = excluded.ts')
-            .run(sub.endpoint, JSON.stringify({ endpoint: sub.endpoint, keys: sub.keys }), Date.now())
+          // An address the push service has ended would only be dropped again: the app has to make a new one.
+          if (pushStatus(db, sub.endpoint).gone) return json({ ok: false, gone: true })
+          db.query('INSERT INTO push_subs (endpoint, json, ts, passkey) VALUES (?, ?, ?, ?) ON CONFLICT(endpoint) DO UPDATE SET json = excluded.json, ts = excluded.ts, passkey = excluded.passkey')
+            .run(sub.endpoint, JSON.stringify({ endpoint: sub.endpoint, keys: sub.keys }), Date.now(), lock.passkeyOf(req))
           return json({ ok: true }, 201)
         }
         if (method === 'POST' && path === '/api/push/unsubscribe') {
@@ -2275,22 +2558,40 @@ export function createHub(opts: HubOptions) {
           if (b?.endpoint) db.query('DELETE FROM push_subs WHERE endpoint = ?').run(b.endpoint)
           return json({ ok: true })
         }
+        // Whether this device would get a notification, from the side that sends them.
+        if (method === 'POST' && path === '/api/push/status') {
+          const b = await req.json().catch(() => null) as any
+          if (typeof b?.endpoint !== 'string') return err(400, 'endpoint expected')
+          return json(pushStatus(db, b.endpoint))
+        }
+        if (method === 'POST' && path === '/api/push/test') {
+          const b = await req.json().catch(() => null) as any
+          if (typeof b?.endpoint !== 'string') return err(400, 'endpoint expected')
+          const res = await sendPushTest(db, vapid, vapidSubject, b.endpoint, { title: agentName, body: 'Notifications work on this device.', thread: null, id: null, tag: 'push-test' })
+          return res ? json(res) : err(404, 'not registered')
+        }
         return err(404, 'not found')
       }
 
       const fm = /^\/files\/([\w-]+)$/.exec(path)
-      if (fm && (method === 'GET' || method === 'HEAD')) return serveFile(req, fm[1], url.searchParams.has('download'))
+      if (fm && (method === 'GET' || method === 'HEAD')) {
+        const w = Number(url.searchParams.get('w'))
+        return w && !url.searchParams.has('download') ? serveThumb(req, fm[1], w) : serveFile(req, fm[1], url.searchParams.has('download'))
+      }
 
-      if (method === 'GET') return serveStatic(path) ?? err(404, 'not found')
+      if (method === 'GET') return serveStatic(req, path) ?? err(404, 'not found')
       return err(405, 'method not allowed')
     },
     error(e) {
+      if (e instanceof URIError) return err(400, 'bad address') // a stray % in the path
       log(`hub: error: ${e?.stack ?? e}`)
       return err(500, 'internal error')
     },
   })
 
   armClock() // fires any timer that came due while the hub was down
+  const backups = createBackups({ dataDir, dir: opts.backupDir, log })
+  backups.start()
 
   if ([...tools.values()].some(t => t.entry?.run)) {
     supervisor = superviseTools([...tools.values()], {
@@ -2306,15 +2607,19 @@ export function createHub(opts: HubOptions) {
     token: agentToken,
     db,
     vapid,
+    backups,
     /** Stops serving at once; the promise resolves once run:true tools have exited too. */
     stop(): Promise<void> {
       clearTimeout(presenceTimer)
+      clearInterval(lockTimer)
       clearInterval(shellTimer) // open shells are closed at the next start
       panes?.stop()
+      needs.stop()
       for (const c of userClients) c.close()
       clearInterval(redeliverTimer)
       clockStopped = true
       clearTimeout(clockTimer)
+      backups.stop()
       for (const c of agentClients.keys()) c.close()
       server.stop(true)
       db.close()

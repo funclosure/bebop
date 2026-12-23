@@ -71,14 +71,3 @@ test('the app gives a video its known shape at once, and measures only the ones 
   expect(files).toContain('if (known) v.style.aspectRatio = `${f.w} / ${f.h}`')
   expect(files).toContain('onloadedmetadata: known ? null : videoShape')
 })
-
-test('away from the bottom the list keeps the reader\'s place when something above grows; scrolling up lets go of the bottom', async () => {
-  const app = await web('app.js')
-  expect(app).toContain('const pin = new ResizeObserver(() => { if (pinned) list.scrollTop = list.scrollHeight; else keepPlace() })')
-  const keep = body(app, 'function keepPlace(')
-  expect(keep).toContain('if (!n?.isConnected) return')
-  expect(keep).toContain('if (Math.abs(d) >= 1) list.scrollTop += d')
-  // Noted on every scroll, with the reader's way: up (and not just moved to the end) unpins at once.
-  expect(app).toContain('const up = top < lastTop - 1 && top < list.scrollHeight - list.clientHeight - 1')
-  expect(app).toContain('pinned = state.atLatest && atBottom() && !up\n  notePlace()')
-})

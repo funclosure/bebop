@@ -78,6 +78,30 @@ async function waitForMessages(): Promise<any[]> {
   }
 }
 
+/**
+ * Tells the hub these messages were handed over: three tries, 2 s each at most. False when it didn't
+ * hear: it then offers them again, which is no reason to keep the agent waiting for this exit.
+ */
+async function handOver(ids: number[]): Promise<boolean> {
+  const post = (path: string) => fetch(`${HUB_URL}${path}`, {
+    method: 'POST',
+    // Whose watcher this is: right after a hub restart the hub can't know which session gets them.
+    headers: { authorization: `Bearer ${token()}`, 'content-type': 'application/json', ...(/^[\w-]{1,80}$/.test(process.env.CLAUDE_CODE_SESSION_ID ?? '') ? { 'x-agent-session': process.env.CLAUDE_CODE_SESSION_ID! } : {}) },
+    body: JSON.stringify({ ids }),
+    signal: AbortSignal.timeout(2000),
+  })
+  for (let i = 0; i < 3; i++) {
+    if (i) await Bun.sleep(300)
+    try {
+      let r = await post('/agent/handed')
+      if (r.status === 404) r = await post('/agent/ack') // a hub from before hand-offs
+      if (r.ok) return true
+      log(`telling the hub failed: HTTP ${r.status}`)
+    } catch (e) { log(`telling the hub failed: ${e instanceof Error ? e.message : e}`) }
+  }
+  return false
+}
+
 /** Stops with a message the agent reads in the watcher's output. */
 function stop(code: number, why: string): never {
   process.stdout.write(`The hub watcher stopped: ${why}\n` + (code === 3
@@ -93,26 +117,23 @@ if (import.meta.main) {
   try { token() } catch (e: any) { stop(2, `can't read the token file ${TOKEN_FILE} (${e?.code ?? e})`) }
   let attempt = 0
   for (;;) {
+    let msgs: any[]
     try {
-      const msgs = await waitForMessages()
-      process.stdout.write(msgs.map(renderTag).join('\n\n') + '\n\nStart the hub watcher again (run_in_background) before replying.\n')
-      const post = (path: string) => fetch(`${HUB_URL}${path}`, {
-        method: 'POST',
-        headers: { authorization: `Bearer ${token()}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ ids: msgs.map(m => m.id) }),
-      })
-      let r = await post('/agent/handed')
-      if (r.status === 404) r = await post('/agent/ack') // a hub from before hand-offs
-      if (!r.ok) log(`telling the hub failed: HTTP ${r.status}`)
-      process.exit(0)
+      msgs = await waitForMessages()
     } catch (err) {
       attempt++
       const msg = err instanceof Error ? err.message : String(err)
       if (/HTTP 401/.test(msg)) stop(2, `the hub at ${HUB_URL} refused the token from ${TOKEN_FILE} (it belongs to another hub)`)
       if (!patient && attempt >= FAIL_AFTER) stop(3, `can't reach the hub at ${HUB_URL} (${attempt} tries: ${msg})`)
       const delay = Math.min(1000 * 2 ** Math.min(attempt - 1, 5), 30000)
-      log(`${err instanceof Error ? err.message : err}; reconnecting in ${delay / 1000}s`)
+      log(`${msg}; reconnecting in ${delay / 1000}s`)
       await Bun.sleep(delay)
+      continue
     }
+    // Printed once, then always exit 0: the agent has them, whatever becomes of the hub.
+    process.stdout.write(msgs.map(renderTag).join('\n\n') + '\n\nStart the hub watcher again (run_in_background) before replying.\n')
+    const ids = msgs.map(m => m.id)
+    if (!await handOver(ids)) process.stdout.write(`The hub didn't confirm the hand-off, so it may offer message ${ids.join(', ')} again: don't act on the same message_id twice.\n`)
+    process.exit(0)
   }
 }
